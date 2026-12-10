@@ -57,6 +57,15 @@ export function slotCounts(ctx: Ctx, taskId: string): SlotCounts {
   return { active: r?.a ?? 0, fulfilled: r?.f ?? 0 };
 }
 
+/** Slot counts for every task with leases, in one grouped query (avoids a per-task query on list endpoints). */
+export function allSlotCounts(ctx: Ctx): Map<string, SlotCounts> {
+  const rows = all<{ task: string; a: number; f: number }>(ctx.db,
+    "SELECT task, SUM(CASE WHEN state = 'active' THEN 1 ELSE 0 END) AS a, SUM(CASE WHEN state = 'fulfilled' THEN 1 ELSE 0 END) AS f FROM leases GROUP BY task");
+  return new Map(rows.map((r) => [r.task, { active: r.a ?? 0, fulfilled: r.f ?? 0 }]));
+}
+
+const NO_SLOTS: SlotCounts = { active: 0, fulfilled: 0 };
+
 /** Live task state (§4.1): stored base state plus automatic open/full/awaiting-outcome moves. */
 export function liveState(ctx: Ctx, t: TaskRow, counts = slotCounts(ctx, t.id)): string {
   if (t.base_state !== "open") return t.base_state;
@@ -286,10 +295,29 @@ export function recordReviewHistory(ctx: Ctx, reviewer: number | undefined, auth
   }
 }
 
-export function taskPublic(ctx: Ctx, t: TaskRow) {
-  const counts = slotCounts(ctx, t.id);
-  const holders = all<{ holder: number; id: string; login: string | null }>(ctx.db,
-    "SELECT l.holder, l.id, p.login FROM leases l LEFT JOIN people p ON p.id = l.holder WHERE l.task = ? AND l.state = 'active' ORDER BY l.slot", t.id);
+type HolderRow = { task: string; holder: number; id: string; login: string | null };
+
+/** Precomputed slot counts and active holders for every task, so list endpoints make two queries, not 2 per task. */
+export interface TaskPublicBatch {
+  counts: Map<string, SlotCounts>;
+  holders: Map<string, HolderRow[]>;
+}
+
+export function taskPublicBatch(ctx: Ctx): TaskPublicBatch {
+  const holders = new Map<string, HolderRow[]>();
+  for (const h of all<HolderRow>(ctx.db,
+    "SELECT l.task, l.holder, l.id, p.login FROM leases l LEFT JOIN people p ON p.id = l.holder WHERE l.state = 'active' ORDER BY l.task, l.slot")) {
+    const list = holders.get(h.task);
+    if (list) list.push(h);
+    else holders.set(h.task, [h]);
+  }
+  return { counts: allSlotCounts(ctx), holders };
+}
+
+export function taskPublic(ctx: Ctx, t: TaskRow, batch?: TaskPublicBatch) {
+  const counts = batch ? batch.counts.get(t.id) ?? NO_SLOTS : slotCounts(ctx, t.id);
+  const holders = batch ? batch.holders.get(t.id) ?? [] : all<HolderRow>(ctx.db,
+    "SELECT l.task, l.holder, l.id, p.login FROM leases l LEFT JOIN people p ON p.id = l.holder WHERE l.task = ? AND l.state = 'active' ORDER BY l.slot", t.id);
   return {
     id: t.id,
     kind: t.kind,

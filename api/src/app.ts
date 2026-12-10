@@ -17,7 +17,7 @@ import {
 import { approverInvolvement, queueSnapshot, reassignableLeases } from "./internal.ts";
 import { RateLimiter } from "./ratelimit.ts";
 import { INTAKE_CSP, buildSnapshot, protocolInfo, renderIntake, snapshotLeases, statusObject } from "./snapshot.ts";
-import { importRepo, taskPublic, taskRow, type TaskRow } from "./tasks.ts";
+import { importRepo, taskPublic, taskPublicBatch, taskRow, type TaskRow } from "./tasks.ts";
 import { all } from "./db.ts";
 import { ApiError, MIN, hmacHex, iso, randomToken, sha256 } from "./util.ts";
 
@@ -177,7 +177,8 @@ export function createApp(deps: Deps): App {
   app.get("/api/v1/tasks", (c) => cached(c, () => {
     const kind = c.req.query("kind");
     const state = c.req.query("state");
-    let list = all<TaskRow>(ctx.db, "SELECT * FROM tasks ORDER BY id").map((t) => taskPublic(ctx, t));
+    const batch = taskPublicBatch(ctx);
+    let list = all<TaskRow>(ctx.db, "SELECT * FROM tasks ORDER BY id").map((t) => taskPublic(ctx, t, batch));
     if (kind) list = list.filter((t) => t.kind === kind);
     if (state) list = list.filter((t) => t.state === state);
     return { status: 200, body: { generated_at: iso(ctx.now()), tasks: list } };

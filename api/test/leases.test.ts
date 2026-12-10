@@ -327,3 +327,17 @@ describe("review debt (REQ-546)", () => {
     expect((await env.req("POST", "/api/v1/leases/claim", { token: t, body: { agent: AGENT, task: "TASK-000001" } })).status).toBe(200);
   });
 });
+
+describe("batched task views", () => {
+  it("taskPublic with a batch matches the per-task queries", async () => {
+    const { taskPublic, taskPublicBatch } = await import("../src/tasks.ts");
+    const env = makeEnv();
+    const t = await env.signIn(620, "batch");
+    await env.req("PUT", "/api/v1/me/profile", { token: t, body: { employers: [], funders: [], capability: { tracks: ["cryptography"], tools: [] } } });
+    expect((await env.req("POST", "/api/v1/leases/claim", { token: t, body: { agent: AGENT, task: "TASK-000002" } })).status).toBe(200);
+    const batch = taskPublicBatch(env.ctx);
+    const rows = env.ctx.db.prepare("SELECT * FROM tasks ORDER BY id").all() as any[];
+    for (const r of rows) expect(taskPublic(env.ctx, r, batch)).toEqual(taskPublic(env.ctx, r));
+    expect(rows.some((r) => taskPublic(env.ctx, r, batch).active === 1)).toBe(true);
+  });
+});

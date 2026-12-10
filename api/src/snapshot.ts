@@ -8,7 +8,7 @@ import { mode, pauses } from "./controls.ts";
 import { all, run, tx } from "./db.ts";
 import { leasePublic, type LeaseRow } from "./leases.ts";
 import { publicPerson, type PersonRow } from "./people.ts";
-import { importRepo, taskPublic, type TaskRow } from "./tasks.ts";
+import { importRepo, taskPublic, taskPublicBatch, type TaskRow } from "./tasks.ts";
 import { canonical, iso, parseIdNumber, parseJson, sha256 } from "./util.ts";
 
 export function protocolInfo(ctx: Ctx, version: string): { version: string; text: string; sha256: string; minisign_signature: string | null; url: string } | null {
@@ -65,12 +65,13 @@ export function intakeItems(ctx: Ctx): SnapshotIntake[] {
 
 export function buildSnapshot(ctx: Ctx, auditTailSize = 500): ApiSnapshot {
   const now = iso(ctx.now());
+  const batch = taskPublicBatch(ctx);
   return {
     schema: "shrincs-api-snapshot/1",
     generated_at: now,
     status: statusObject(ctx),
     tasks: all<TaskRow>(ctx.db, "SELECT * FROM tasks ORDER BY id").map((t) => {
-      const p = taskPublic(ctx, t);
+      const p = taskPublic(ctx, t, batch);
       return { id: p.id, state: p.state as ApiSnapshot["tasks"][number]["state"], slots: p.slots, active: p.active, fulfilled: p.fulfilled, holders: p.holders, flagged: p.flagged };
     }),
     leases: snapshotLeases(ctx, "state = 'active' OR ended_at >= '" + iso(new Date(ctx.now().getTime() - 7 * 86_400_000)) + "'"),
