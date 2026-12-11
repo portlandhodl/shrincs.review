@@ -126,7 +126,12 @@ export interface AttentionItem {
   detail?: string;
 }
 
-export function attention(ctx: Ctx, person: number): { blocking_obligations: AttentionItem[]; advisory_queues: { kind: string; items: string[] }[] } {
+/** Newest advisory items returned per kind; `total` gives the full count (the table only grows). */
+export const ADVISORY_ITEMS_PER_KIND = 100;
+
+export function attention(
+  ctx: Ctx, person: number, opts: { advisory?: boolean } = {},
+): { blocking_obligations: AttentionItem[]; advisory_queues: { kind: string; items: string[]; total: number }[] } {
   const now = ctx.now();
   const blockAfter = ctx.policy.leases.attention_block_hours * HOUR;
   const items: AttentionItem[] = [];
@@ -149,10 +154,14 @@ export function attention(ctx: Ctx, person: number): { blocking_obligations: Att
       }
     }
   }
-  const advisory = all<{ kind: string; object: string }>(ctx.db, "SELECT kind, object FROM advisory ORDER BY at");
-  const byKind = new Map<string, string[]>();
-  for (const a of advisory) byKind.set(a.kind, [...(byKind.get(a.kind) ?? []), a.object]);
-  return { blocking_obligations: items, advisory_queues: [...byKind].map(([kind, list]) => ({ kind, items: list })) };
+  if (opts.advisory === false) return { blocking_obligations: items, advisory_queues: [] };
+  // Shared suggestions for everyone (protocol: optional, never blocking). Newest first per kind, capped.
+  const queues: { kind: string; items: string[]; total: number }[] = [];
+  for (const { kind, n } of all<{ kind: string; n: number }>(ctx.db, "SELECT kind, COUNT(*) AS n FROM advisory GROUP BY kind ORDER BY kind")) {
+    const list = all<{ object: string }>(ctx.db, "SELECT object FROM advisory WHERE kind = ? ORDER BY at DESC, object LIMIT ?", kind, ADVISORY_ITEMS_PER_KIND).map((r) => r.object);
+    queues.push({ kind, items: list, total: n });
+  }
+  return { blocking_obligations: items, advisory_queues: queues };
 }
 
 // ---- stuck leases (session 21) ----------------------------------------------------------------
@@ -333,7 +342,7 @@ function preflight(ctx: Ctx, p: PersonRow, wantResearch: boolean): void {
   if (p.cooldown_until && p.cooldown_until > iso(now)) {
     throw new ApiError("limit-reached", "cannot-assess-cooldown", Math.ceil((new Date(p.cooldown_until).getTime() - now.getTime()) / 1000));
   }
-  const att = attention(ctx, p.id);
+  const att = attention(ctx, p.id, { advisory: false }); // only blocking items matter here
   const blocking = att.blocking_obligations.filter((i) => i.blocks_leasing);
   if (blocking.length) throw new ApiError("attention-required", blocking.map((b) => `${b.kind}:${b.object}`).join(","));
   const lim = limits(ctx, p);
