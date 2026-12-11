@@ -259,6 +259,23 @@ describe("leasing", () => {
     expect(await late.json()).toMatchObject({ error: "invalid-input", reason: "lease-expired-outside-grace" });
   });
 
+  it("accepts the request field names protocol.txt gives (task_id, text, pr_url)", async () => {
+    const env = makeEnv();
+    const a = await contributor(env, 280, "proto");
+    const claim = (await (await env.req("POST", "/api/v1/leases/claim", { token: a, body: { agent: AGENT, task_id: "unsolicited-finding" } })).json()) as any;
+    expect(claim.lease.id).toMatch(/^LSE-/);
+    const l = claim.lease;
+    expect((await env.req("POST", `/api/v1/leases/${l.id}/notes`, { token: a, body: { type: "approach", text: "Reading the verifier first." } })).status).toBe(200);
+    expect(await (await env.req("POST", `/api/v1/leases/${l.id}/notes`, { token: a, body: { type: "progress", text: "bidi \u202e here" } })).json()).toMatchObject({ reason: "control-or-bidi-characters" });
+    const repo = env.ctx.config.contentRepo;
+    expect(await (await env.req("POST", `/api/v1/leases/${l.id}/submissions`, { token: a, body: { pr_url: "https://github.com/someone/else/pull/9" } })).json()).toMatchObject({ error: "invalid-input", reason: "pr_url" });
+    expect(await (await env.req("POST", `/api/v1/leases/${l.id}/submissions`, { token: a, body: { pr: 10, pr_url: `https://github.com/${repo}/pull/9` } })).json()).toMatchObject({ error: "invalid-input", reason: "pr_url" });
+    const s = await env.req("POST", `/api/v1/leases/${l.id}/submissions`, { token: a, body: { pr_url: `https://github.com/${repo}/pull/9`, closing: false } });
+    expect(s.status).toBe(200);
+    const row = env.ctx.db.prepare("SELECT pr, pr_url FROM submissions WHERE lease = ?").get(l.id) as { pr: number; pr_url: string };
+    expect(row).toEqual({ pr: 9, pr_url: `https://github.com/${repo}/pull/9` });
+  });
+
   it("reserve IDs: sequential, 6-digit, <=4 extra FND per finding lease", async () => {
     const env = makeEnv({ policy: LEGACY_POLICY });
     const a = await contributor(env, 280, "ids");

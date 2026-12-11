@@ -450,7 +450,8 @@ export function nextTask(ctx: Ctx, person: number, body: Record<string, unknown>
 
 export function claimTask(ctx: Ctx, person: number, body: Record<string, unknown>, requestId: string): Record<string, unknown> {
   const agent = parseAgent(body.agent);
-  const taskId = body.task;
+  // protocol.txt 5.3 names the field "task_id"; "task" is the original name. Both are accepted.
+  const taskId = body.task ?? body.task_id;
   if (typeof taskId !== "string") throw new ApiError("invalid-input", "task");
   const t = taskRow(ctx, taskId);
   if (!t) throw new ApiError("invalid-input", `not-found: ${taskId}`, undefined, 404);
@@ -626,7 +627,8 @@ export function postNote(ctx: Ctx, person: number, id: string, body: Record<stri
     const l = holderLease(ctx, person, id);
     if (l.state !== "active") throw new ApiError("invalid-input", `lease-${l.state}`);
     const type = body.type;
-    const content = body.content;
+    // protocol.txt 5.6 names the field "text"; "content" is the original name. Both are accepted.
+    const content = body.content ?? body.text;
     if (typeof type !== "string" || !ctx.policy.leases.note_types.includes(type)) throw new ApiError("invalid-input", `type must be one of ${ctx.policy.leases.note_types.join(",")}`);
     if (typeof content !== "string" || !content.trim()) throw new ApiError("invalid-input", "content");
     if ([...content].length > ctx.policy.leases.note_max_chars) throw new ApiError("invalid-input", `content longer than ${ctx.policy.leases.note_max_chars} characters`);
@@ -733,11 +735,24 @@ export function claimHash(claim: string, targets: string[], evidence: string): s
   return sha256(canonical({ claim, targets, evidence }));
 }
 
+/** The PR number of a pull-request URL in the content repository, or null if it is not one. */
+export function prNumberFromUrl(contentRepo: string, url: unknown): number | null {
+  if (typeof url !== "string") return null;
+  const m = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/([1-9][0-9]{0,9})\/?$/.exec(url.trim());
+  const [, repo, num] = m ?? [];
+  if (!repo || !num || repo.toLowerCase() !== contentRepo.toLowerCase()) return null;
+  return Number(num);
+}
+
 export function linkSubmission(ctx: Ctx, actor: string, l: LeaseRow, body: Record<string, unknown>, requestId: string): Record<string, unknown> {
   return tx(ctx.db, () => {
-    const pr = body.pr;
+    // protocol.txt 6.9 sends only {"pr_url"}; the number is taken from it when "pr" is absent.
+    const urlPr = prNumberFromUrl(ctx.config.contentRepo, body.pr_url);
+    if (body.pr === undefined && body.pr_url !== undefined && urlPr === null) throw new ApiError("invalid-input", "pr_url");
+    const pr = body.pr ?? urlPr;
     if (typeof pr !== "number" || !Number.isInteger(pr) || pr < 1) throw new ApiError("invalid-input", "pr");
-    const prUrl = typeof body.pr_url === "string" ? body.pr_url : `https://github.com/${ctx.config.contentRepo}/pull/${pr}`;
+    if (urlPr !== null && urlPr !== pr) throw new ApiError("invalid-input", "pr_url");
+    const prUrl = `https://github.com/${ctx.config.contentRepo}/pull/${pr}`;
     const claim = typeof body.claim === "string" ? body.claim : "";
     const evidence = typeof body.evidence === "string" ? body.evidence : "";
     const targets = isStringArray(body.targets) ? body.targets : [];
