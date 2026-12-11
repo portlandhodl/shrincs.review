@@ -64,7 +64,9 @@ Contributors never get the Admin role. Remove the bypass when a second maintaine
      conversation resolution off; **Allowed merge methods: Squash** only.
    - **Require status checks to pass:** **Require branches to be up to date** off. Add check **`shrincs-gate`**
      with source **`shrincs-review-bot`**, not "any source" (T-22). Add **`ci-merge-group`** with source GitHub
-     Actions as a second required check (ADR 0027, accepted; `require_ci_merge_group = true` sets it); no other `ci.yml`
+     Actions as a second required check (ADR 0027, accepted; `require_ci_merge_group = true` sets it). ADR 0036
+     (proposed) replaces that with `shrincs-gate` carrying the result (`hygiene_merge_group_ci = "fold"`, then
+     `require_ci_merge_group = false`), so fork PRs need no workflow-run approval; no other `ci.yml`
      job (`check`, `infra`) is required (ADR 5092). If the picker only lists checks it has seen, open a
      test PR first so that hygiene posts `shrincs-gate` once, then come back.
    - **Require merge queue:** merge method **Squash and merge**; build concurrency **50**; minimum group size

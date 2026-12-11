@@ -93,6 +93,9 @@ interface HeadOpts {
   /** Extra tarball entries, named relative to the repository root. */
   extra?: { name: string; data: string; type: string }[];
   changedFiles?: number;
+  /** The `ci` merge_group runs on the queue SHA and the ci-merge-group job of run 77 (ADR 0036). */
+  ciRuns?: { id: number; path: string; head_sha: string; event: string; status: string; conclusion: string | null }[];
+  ciJob?: { name: string; status: string; conclusion: string | null };
 }
 
 function github(opts: HeadOpts = {}) {
@@ -138,6 +141,11 @@ function github(opts: HeadOpts = {}) {
       return jsonResponse({});
     }
     if (r.url.pathname === "/search/issues") return jsonResponse({ total_count: 1 });
+    if (p === "/actions/runs" && r.url.searchParams.get("event") === "merge_group") {
+      return jsonResponse({ workflow_runs: (opts.ciRuns ?? []).filter((x) => x.head_sha === r.url.searchParams.get("head_sha")) });
+    }
+    if (p === "/actions/runs/77/jobs" && r.url.searchParams.get("filter") === "latest") return jsonResponse({ jobs: opts.ciJob ? [opts.ciJob] : [] });
+    if (p === `/compare/main...${QUEUE}`) return jsonResponse({ status: "ahead", ahead_by: 1, behind_by: 0, commits: [{ sha: "d".repeat(40), commit: { message: "FND-000005 docs: claim (#5)\n" } }] });
     return undefined;
   };
   return { route, checks, labels, closed };
@@ -168,13 +176,15 @@ const prEvent = (kind = "pull_request.opened"): NormalizedEvent => ({
   pr: { number: 5, head_sha: HEAD, base_ref: "main", head_ref: "t/TASK-000001/7/FND-000005", head_repo: "alice/shrincs.review", title: "x", author_id: 42, author_login: "alice", state: "open", merged: false, merge_commit_sha: null },
 });
 
-function setup(leaseValid = true, opts: HeadOpts = {}) {
+const QUEUE = "a".repeat(40);
+
+function setup(leaseValid = true, opts: HeadOpts = {}, extraEnv: Record<string, string> = {}) {
   const gh = github(opts);
   const api = taskApi(leaseValid);
   const f = fakeFetch(gh.route, api.route);
   const scratchDir = mkdtempSync(join(tmpdir(), "hyg-"));
   const broker = new FakeInvoker({ "shrincs-review-broker-hygiene": () => ({ token: "ghs_hygiene", expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { contents: "read" } }) });
-  const h = makeHygieneHandler(configFromEnv(env), { secrets: new StaticSecrets({ "arn:hmac": HMAC }), invoker: broker, fetch: f, sleep: async () => {}, scratchDir, logger: quiet });
+  const h = makeHygieneHandler(configFromEnv({ ...env, ...extraEnv }), { secrets: new StaticSecrets({ "arn:hmac": HMAC }), invoker: broker, fetch: f, sleep: async () => {}, scratchDir, logger: quiet });
   return { h, gh, api, f, scratchDir, broker };
 }
 
@@ -233,6 +243,34 @@ describe("hygiene main", () => {
     expect(c.conclusion).toBe("failure");
     expect(c.output.summary).toContain('- paths.incomplete "files"');
     expect(c.output.summary).toContain("platform-approval-required");
+  });
+
+  it("with MERGE_GROUP_CI=fold, completes a merge group's shrincs-gate from the ci-merge-group job of the ci run (ADR 0036)", async () => {
+    const run = { id: 77, path: ".github/workflows/ci.yml", head_sha: QUEUE, event: "merge_group", status: "completed", conclusion: "success" };
+    const wr: NormalizedEvent = {
+      kind: "workflow_run.completed", delivery: "4f6c1d7e-0000-1111-2222-333344445556", repo: REPO, sender: { id: null, login: null },
+      workflow_run: { ...run, head_branch: `gh-readonly-queue/main/pr-5-${"9".repeat(40)}` },
+    };
+    const posted = (s: ReturnType<typeof setup>) => s.gh.checks.map((c) => [c.head_sha, c.status, c.conclusion ?? null]);
+    // Job passed: one completed success on the queue SHA (not the PR head).
+    const ok = setup(true, { ciRuns: [run], ciJob: { name: "ci-merge-group", status: "completed", conclusion: "success" } }, { MERGE_GROUP_CI: "fold" });
+    expect(((await ok.h(wr)) as HygieneResult).evaluated).toEqual([5]);
+    expect(posted(ok)).toEqual([[QUEUE, "completed", "success"]]);
+    // Job failed, or the run finished without it: failure.
+    const failed = setup(true, { ciRuns: [run], ciJob: { name: "ci-merge-group", status: "completed", conclusion: "failure" } }, { MERGE_GROUP_CI: "fold" });
+    await failed.h(wr);
+    expect(posted(failed)).toEqual([[QUEUE, "completed", "failure"]]);
+    const nojob = setup(true, { ciRuns: [run] }, { MERGE_GROUP_CI: "fold" });
+    await nojob.h(wr);
+    expect(posted(nojob)).toEqual([[QUEUE, "completed", "failure"]]);
+    // No run yet: posted in progress, without a conclusion.
+    const waiting = setup(true, { ciRuns: [] }, { MERGE_GROUP_CI: "fold" });
+    await waiting.h(wr);
+    expect(posted(waiting)).toEqual([[QUEUE, "in_progress", null]]);
+    // Unset: workflow_run events change nothing.
+    const off = setup(true, { ciRuns: [run], ciJob: { name: "ci-merge-group", status: "completed", conclusion: "success" } });
+    expect(((await off.h(wr)) as HygieneResult).evaluated).toEqual([]);
+    expect(off.gh.checks).toEqual([]);
   });
 
   it("closes with no-lease (PATCH state=closed, no comment) when the lease is invalid", async () => {

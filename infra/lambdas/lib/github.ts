@@ -172,6 +172,21 @@ export interface GhReview {
   submitted_at?: string;
 }
 
+export interface GhWorkflowRun {
+  id: number;
+  path: string;
+  head_sha: string;
+  event: string;
+  status: string;
+  conclusion: string | null;
+}
+
+export interface GhJob {
+  name: string;
+  status: string;
+  conclusion: string | null;
+}
+
 export interface CheckRunInput {
   name: string;
   head_sha: string;
@@ -464,6 +479,15 @@ export class GitHubClient {
   }
 
   // ---- checks
+  // ---- actions (read): the merge-group CI result folded into `shrincs-gate` (ADR 0036)
+  async listWorkflowRunsForSha(headSha: string, event: string): Promise<GhWorkflowRun[]> {
+    return (await this.request<{ workflow_runs?: GhWorkflowRun[] }>("GET", this.r("/actions/runs"), { query: { head_sha: headSha, event, per_page: 30 } })).data.workflow_runs ?? [];
+  }
+  /** Jobs of a run's latest attempt. */
+  async listRunJobs(runId: number): Promise<GhJob[]> {
+    return (await this.request<{ jobs?: GhJob[] }>("GET", this.r(`/actions/runs/${runId}/jobs`), { query: { filter: "latest", per_page: 100 } })).data.jobs ?? [];
+  }
+
   async createCheckRun(input: CheckRunInput): Promise<{ id: number }> {
     return (await this.request<{ id: number }>("POST", this.r("/check-runs"), { body: input })).data;
   }

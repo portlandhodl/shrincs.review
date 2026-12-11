@@ -44,3 +44,5 @@ ADR 5092 (which made it informational).
 ## Consequences
 - Accepted by the owner on 2026-12-11; ruleset M requires `ci-merge-group` next to `shrincs-gate`.
 - `infra/modules/github/README.md` (required checks) and ADR 5092 carry an "Update" note.
+- **Update (ADR 0036, proposed):** fork PRs stalled on workflow-run approval. ADR 0036 moves the requirement into
+  `shrincs-gate`, which waits for `ci-merge-group` on each merge group, so Ruleset M can require `shrincs-gate` alone.

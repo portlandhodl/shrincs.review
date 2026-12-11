@@ -18,7 +18,7 @@ import type { GitHubClient, GhPull } from "../lib/github.ts";
 import type { TaskApiClient } from "../lib/task-api.ts";
 import { extractTarGz, type TarLimits } from "../lib/tar.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
-import type { GithubPort, PrDetails, TaskApiPort } from "./handler.ts";
+import { CI_MERGE_GROUP_JOB, CI_WORKFLOW_PATH, type GithubPort, type MergeGroupCi, type PrDetails, type TaskApiPort } from "./handler.ts";
 
 /** Label namespaces the App may add or remove (01 §7.4). `triage:` is the orchestrator's, `gate:` maintainers'. */
 export const APP_LABEL_NAMESPACES = ["kind:", "state:", "sev:", "hygiene:"];
@@ -143,7 +143,7 @@ export function keepTreeIssues(issues: Issue[], paths: string[]): Issue[] {
 
 // ---------------------------------------------------------------- GithubPort
 
-export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: TrustedConfig, event: NormalizedEvent): GithubPort {
+export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: TrustedConfig, event: NormalizedEvent, baseBranch = "main"): GithubPort {
   const pulls = new Map<number, Promise<GhPull>>();
   const pull = (n: number) => {
     let p = pulls.get(n);
@@ -193,13 +193,16 @@ export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: Trus
       }
       return [...last.entries()].filter(([, r]) => r.state === "APPROVED" && r.commit_id === p.head.sha).map(([user_id]) => ({ user_id }));
     },
-    async prsForMergeGroup(headSha) {
+    async prsForMergeGroup(headSha, headRef) {
       const mg = event.merge_group;
       const nums = new Set<number>();
-      const m = /\/pr-(\d+)-[0-9a-f]+$/.exec(mg?.head_ref ?? "");
+      const m = /\/pr-(\d+)-[0-9a-f]+$/.exec(mg?.head_ref ?? headRef ?? "");
       if (m) nums.add(Number(m[1]));
-      if (mg?.base_sha) {
-        const cmp = await gh.compareCommits(mg.base_sha, headSha);
+      // A workflow_run carries no merge-group base: compare from the base branch, which lists this group's PRs and
+      // any earlier group it was built on (those are re-checked too, which can only fail closed).
+      const base = mg?.base_sha || (headRef ? baseBranch : "");
+      if (base) {
+        const cmp = await gh.compareCommits(base, headSha);
         for (const c of cmp.commits) {
           const t = /\(#(\d+)\)\s*$/.exec(c.commit.message.split("\n")[0] ?? "");
           if (t) nums.add(Number(t[1]));
@@ -207,11 +210,24 @@ export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: Trus
       }
       return [...nums].sort((a, b) => a - b);
     },
+    async mergeGroupCi(headSha): Promise<MergeGroupCi> {
+      const runs = (await gh.listWorkflowRunsForSha(headSha, "merge_group"))
+        .filter((r) => r.path === CI_WORKFLOW_PATH && r.head_sha === headSha && r.event === "merge_group")
+        .sort((a, b) => b.id - a.id);
+      const run = runs[0];
+      if (!run) return "missing";
+      if (run.status !== "completed") return "pending";
+      const job = (await gh.listRunJobs(run.id)).find((j) => j.name === CI_MERGE_GROUP_JOB);
+      if (!job) return "failure"; // the run finished without the job: fail closed
+      if (job.status !== "completed") return "pending";
+      return job.conclusion === "success" ? "success" : "failure";
+    },
     async isMaintainer(userId) {
       return maintainers.has(userId);
     },
     async postCheckRun(run) {
-      await gh.createCheckRun({ name: run.name, head_sha: run.head_sha, status: "completed", conclusion: run.conclusion, completed_at: new Date().toISOString(), output: run.output });
+      if (run.conclusion === "pending") await gh.createCheckRun({ name: run.name, head_sha: run.head_sha, status: "in_progress", output: run.output });
+      else await gh.createCheckRun({ name: run.name, head_sha: run.head_sha, status: "completed", conclusion: run.conclusion, completed_at: new Date().toISOString(), output: run.output });
     },
     async setLabels(n, change) {
       const p = await pull(n);

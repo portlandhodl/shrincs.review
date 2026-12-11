@@ -25,6 +25,26 @@ describe("ci-merge-group as a required check (ADR 0027)", () => {
     expect(code("envs/prod/main.tf")).toMatch(/require_ci_merge_group\s*=\s*var\.require_ci_merge_group/);
     const ci = readFileSync(join(INFRA, "../.github/workflows/ci.yml"), "utf8");
     expect(ci).toMatch(/\n  ci-merge-group:\n    if: github\.event_name == 'merge_group'/);
-    expect(read(join(INFRA, "envs/prod/launch.tfvars.example"))).toMatch(/^require_ci_merge_group = true\b/m);
+  });
+});
+
+describe("ci-merge-group carried by shrincs-gate (ADR 0036)", () => {
+  const example = read(join(INFRA, "envs/prod/launch.tfvars.example"));
+  it("never drops the hosted check from the ruleset without the gate carrying it", () => {
+    const required = /^require_ci_merge_group = true\b/m.test(example);
+    const folded = /^hygiene_merge_group_ci = "fold"/m.test(example);
+    expect(required || folded).toBe(true);
+    expect(folded).toBe(true);
+  });
+  it("is off by default and reaches the hygiene Lambda as MERGE_GROUP_CI", () => {
+    expect(varDefault("envs/prod/variables.tf", "hygiene_merge_group_ci")).toBe('"off"');
+    expect(varDefault("modules/github-app-broker/variables.tf", "hygiene_merge_group_ci")).toBe('"off"');
+    expect(code("envs/prod/main.tf")).toMatch(/hygiene_merge_group_ci\s*=\s*var\.hygiene_merge_group_ci/);
+    expect(code("modules/github-app-broker/main.tf")).toMatch(/MERGE_GROUP_CI\s*=\s*var\.hygiene_merge_group_ci/);
+  });
+  it("names the workflow and job the gate reads", () => {
+    const handler = readFileSync(join(INFRA, "lambdas/hygiene/handler.ts"), "utf8");
+    expect(handler).toMatch(/CI_WORKFLOW_PATH = "\.github\/workflows\/ci\.yml"/);
+    expect(handler).toMatch(/CI_MERGE_GROUP_JOB = "ci-merge-group"/);
   });
 });

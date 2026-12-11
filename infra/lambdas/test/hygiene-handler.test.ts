@@ -9,7 +9,7 @@ const FORM = "## Record\n\n```\ntask: TASK-000001\nlease: 7\nfinding: FND-000010
 const MSG = "FND-000010 sec: claim\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: TASK-000001\nSigned-off-by: A <a@users.noreply.github.com>\n";
 const FINDING = "---\nid: FND-000010\ntitle: A short claim\nclaim: The bound is loose.\nfinding_type: sec\nclaimed_severity: low\n---\nDetails.\n";
 
-function fake(over: { pr?: Partial<PrDetails>; api?: Partial<TaskApiPort>; gh?: Partial<GithubPort> } = {}) {
+function fake(over: { pr?: Partial<PrDetails>; api?: Partial<TaskApiPort>; gh?: Partial<GithubPort>; fold?: boolean } = {}) {
   const calls: { checks: unknown[]; labels: unknown[]; closed: [number, string][]; events: Record<string, unknown>[] } = { checks: [], labels: [], closed: [], events: [] };
   const pr: PrDetails = { number: 5, head_sha: "b".repeat(40), head_ref: "t/TASK-000001/7/FND-000010", title: "FND-000010 sec: a short claim summary", body: FORM, author_id: 42, author_login: "alice", changed_files: 1, ...over.pr };
   const github: GithubPort = {
@@ -19,6 +19,7 @@ function fake(over: { pr?: Partial<PrDetails>; api?: Partial<TaskApiPort>; gh?: 
     readFile: async (_sha, path) => (path === "findings/FND-000010/finding.md" ? FINDING : undefined),
     listApprovals: async () => [],
     prsForMergeGroup: async () => [5],
+    mergeGroupCi: async () => "missing",
     isMaintainer: async () => false,
     postCheckRun: async (r) => void calls.checks.push(r),
     setLabels: async (_n, c) => void calls.labels.push(c),
@@ -32,7 +33,7 @@ function fake(over: { pr?: Partial<PrDetails>; api?: Partial<TaskApiPort>; gh?: 
     approvers: async () => [],
     ...over.api,
   };
-  const deps: HygieneDeps = { policy, github, api, validateTree: async () => [], repoUrl: "https://github.com/example/repo" };
+  const deps: HygieneDeps = { policy, github, api, validateTree: async () => [], repoUrl: "https://github.com/example/repo", foldMergeGroupCi: over.fold };
   return { deps, calls };
 }
 
@@ -87,6 +88,15 @@ describe("hygiene handler", () => {
     const { deps, calls } = fake();
     await handleHygiene({ kind: "merge_group.checks_requested", delivery: "d2", repo: null, sender: { id: null, login: null }, merge_group: { head_sha: "e".repeat(40), head_ref: "gh-readonly-queue/main/pr-5" } }, deps);
     expect(calls.checks).toEqual([expect.objectContaining({ head_sha: "e".repeat(40), conclusion: "success" })]);
+  });
+  it("leaves merge groups to the PR checks alone while the CI fold is off", async () => {
+    let asked = 0;
+    const { deps, calls } = fake({ gh: { mergeGroupCi: async () => (asked++, "failure") } });
+    await handleHygiene(mergeGroup(), deps);
+    expect(calls.checks).toEqual([expect.objectContaining({ conclusion: "success" })]);
+    expect(asked).toBe(0);
+    await handleHygiene(ciRun(), deps); // workflow_run events do nothing while the fold is off
+    expect(calls.checks).toHaveLength(1);
   });
   it("ignores closed PRs and unrelated actions", async () => {
     const { deps, calls } = fake();
@@ -167,5 +177,67 @@ describe("hygiene re-evaluates on review events", () => {
     const { deps, calls } = platformPr(true);
     expect((await handleHygiene(ev, deps)).evaluated).toEqual([5]);
     expect(reasons(calls.checks[0])).not.toContain("platform-approval-required");
+  });
+});
+
+// ADR 0036: a merge group's shrincs-gate carries the hosted ci-merge-group result, so no hosted check is required on PRs.
+const QSHA = "e".repeat(40);
+const mergeGroup = (): NormalizedEvent => ({ kind: "merge_group.checks_requested", delivery: "d2", repo: null, sender: { id: null, login: null }, merge_group: { head_sha: QSHA, head_ref: "gh-readonly-queue/main/pr-5-" + "a".repeat(40) } });
+const ciRun = (over: Partial<NonNullable<NormalizedEvent["workflow_run"]>> = {}, kind = "workflow_run.completed"): NormalizedEvent => ({
+  kind, delivery: "d3", repo: "example/repo", sender: { id: null, login: null },
+  workflow_run: { id: 77, path: ".github/workflows/ci.yml", head_branch: "gh-readonly-queue/main/pr-5-" + "a".repeat(40), head_sha: QSHA, event: "merge_group", status: "completed", conclusion: "success", ...over },
+});
+const summaryOf = (c: unknown) => (c as { output: { summary: string } }).output.summary;
+
+describe("merge-group CI folded into shrincs-gate (ADR 0036)", () => {
+  it("holds the group in progress until ci-merge-group reports, then completes on the ci run", async () => {
+    let ci: "missing" | "pending" | "success" = "missing";
+    const seen: (string | undefined)[] = [];
+    const { deps, calls } = fake({ fold: true, gh: { mergeGroupCi: async () => ci, prsForMergeGroup: async (_sha, ref) => (seen.push(ref), [5]) } });
+    await handleHygiene(mergeGroup(), deps);
+    expect(calls.checks).toEqual([expect.objectContaining({ name: "shrincs-gate", head_sha: QSHA, conclusion: "pending" })]);
+    expect(summaryOf(calls.checks[0])).toContain("ci-merge-group: missing");
+    ci = "pending";
+    await handleHygiene(ciRun({ conclusion: null, status: "in_progress" }, "workflow_run.in_progress"), deps); // only completed runs count
+    expect(calls.checks).toHaveLength(1);
+    ci = "success";
+    const r = await handleHygiene(ciRun(), deps);
+    expect(r.evaluated).toEqual([5]);
+    expect(calls.checks[1]).toMatchObject({ head_sha: QSHA, conclusion: "success" });
+    expect(summaryOf(calls.checks[1])).toContain("ci-merge-group: success");
+    expect(seen).toEqual([undefined, "gh-readonly-queue/main/pr-5-" + "a".repeat(40)]); // the queue branch from the run
+  });
+
+  it("fails the group when ci-merge-group failed, and reads the job rather than trusting the event", async () => {
+    const { deps, calls } = fake({ fold: true, gh: { mergeGroupCi: async () => "failure" } });
+    await handleHygiene(ciRun({ conclusion: "success" }), deps);
+    expect(calls.checks).toEqual([expect.objectContaining({ conclusion: "failure" })]);
+    expect(summaryOf(calls.checks[0])).toContain("ci-merge-group: failure");
+  });
+
+  it("completes at once when CI already finished, and fails on a failing PR without asking CI", async () => {
+    const ok = fake({ fold: true, gh: { mergeGroupCi: async () => "success" } });
+    await handleHygiene(mergeGroup(), ok.deps);
+    expect(ok.calls.checks).toEqual([expect.objectContaining({ conclusion: "success" })]);
+    let asked = 0;
+    const bad = fake({ fold: true, pr: { body: "" }, gh: { mergeGroupCi: async () => (asked++, "success") } });
+    await handleHygiene(mergeGroup(), bad.deps);
+    expect(bad.calls.checks).toEqual([expect.objectContaining({ conclusion: "failure" })]);
+    expect(asked).toBe(0);
+  });
+
+  it("re-reads CI once after posting in progress, so a run that finished meanwhile is not left pending", async () => {
+    const answers: ("pending" | "success")[] = ["pending", "success"];
+    const { deps, calls } = fake({ fold: true, gh: { mergeGroupCi: async () => answers.shift() ?? "success" } });
+    await handleHygiene(mergeGroup(), deps);
+    expect(calls.checks.map((c) => (c as { conclusion: string }).conclusion)).toEqual(["pending", "success"]);
+  });
+
+  it("ignores other workflows, non-merge-group runs and malformed SHAs", async () => {
+    const { deps, calls } = fake({ fold: true, gh: { mergeGroupCi: async () => "success" } });
+    for (const over of [{ path: ".github/workflows/site.yml" }, { event: "pull_request" }, { event: "push" }, { head_sha: "not-a-sha" }]) {
+      await handleHygiene(ciRun(over), deps);
+    }
+    expect(calls.checks).toEqual([]);
   });
 });

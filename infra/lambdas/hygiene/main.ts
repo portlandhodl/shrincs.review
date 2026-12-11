@@ -14,7 +14,8 @@ import { HeadTrees, PeopleCache, TrustedConfigLoader, makeGithubPort, makeTaskAp
 import { handleHygiene, type HygieneResult } from "./handler.ts";
 
 export const REQUIRED_ENV = ["CONTENT_REPO", "TASK_API_BASE", "INTERNAL_HMAC_SECRET_ARN", "BROKER_FUNCTION_NAME", "AWS_REGION"] as const;
-export const OPTIONAL_ENV = ["DEFAULT_BRANCH", "GITHUB_API_BASE", "GITHUB_CALL_BUDGET", "DISCUSSION_QUEUE_URL"] as const;
+// MERGE_GROUP_CI=fold: a merge group's shrincs-gate waits for the hosted ci-merge-group job (ADR 0036). Unset: off.
+export const OPTIONAL_ENV = ["DEFAULT_BRANCH", "GITHUB_API_BASE", "GITHUB_CALL_BUDGET", "DISCUSSION_QUEUE_URL", "MERGE_GROUP_CI"] as const;
 
 export type HygieneConfig = Record<(typeof REQUIRED_ENV)[number], string> & Partial<Record<(typeof OPTIONAL_ENV)[number], string>>;
 
@@ -64,10 +65,11 @@ export function makeHygieneHandler(cfg: HygieneConfig, ports: HygienePorts) {
       const trusted = await trustedLoader.load(gh);
       const res = await handleHygiene(event, {
         policy: trusted.policy,
-        github: makeGithubPort(gh, trees, trusted, event),
+        github: makeGithubPort(gh, trees, trusted, event, cfg.DEFAULT_BRANCH ?? "main"),
         api: makeTaskApiPort(api, gh, people, trusted, event),
         validateTree: (sha, paths) => validateHeadTree(trees, trusted, sha, paths),
         repoUrl: `https://github.com/${cfg.CONTENT_REPO}`,
+        foldMergeGroupCi: cfg.MERGE_GROUP_CI === "fold",
       });
       log.info("hygiene.done", { delivery: event.delivery, kind: event.kind, ...res, github_calls: gh.used });
       return res;

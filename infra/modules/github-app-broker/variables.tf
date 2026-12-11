@@ -199,3 +199,13 @@ variable "bot_sender_ids" {
     error_message = "bot_sender_ids must be numeric user IDs."
   }
 }
+
+variable "hygiene_merge_group_ci" {
+  description = "ADR 0036: \"fold\" makes a merge group's shrincs-gate wait for the hosted ci-merge-group job; \"off\" decides from the PRs alone."
+  type        = string
+  default     = "off"
+  validation {
+    condition     = contains(["off", "fold"], var.hygiene_merge_group_ci)
+    error_message = "hygiene_merge_group_ci must be \"off\" or \"fold\"."
+  }
+}

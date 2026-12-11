@@ -12,6 +12,12 @@ import { evaluateGate, type Approval, type GateDecision, type LeaseVerification 
 
 export const CHECK_NAME = "shrincs-gate";
 
+/** The hosted CI workflow and its merge-group job, whose result `shrincs-gate` carries for a merge group (ADR 0036). */
+export const CI_WORKFLOW_PATH = ".github/workflows/ci.yml";
+export const CI_MERGE_GROUP_JOB = "ci-merge-group";
+/** `missing`: no `ci` run for the SHA yet. `pending`: a run exists and the job has not finished. */
+export type MergeGroupCi = "success" | "failure" | "pending" | "missing";
+
 export interface PrDetails {
   number: number;
   head_sha: string;
@@ -33,10 +39,13 @@ export interface GithubPort {
   /** File text at a commit; undefined when missing or not text. */
   readFile(sha: string, path: string): Promise<string | undefined>;
   listApprovals(number: number): Promise<{ user_id: number }[]>;
-  /** PRs for a head SHA in a merge_group batch. */
-  prsForMergeGroup(headSha: string): Promise<number[]>;
+  /** PRs for a head SHA in a merge_group batch; `headRef` is the queue branch when the event is not a merge_group. */
+  prsForMergeGroup(headSha: string, headRef?: string): Promise<number[]>;
+  /** The `ci-merge-group` job of the newest `ci` merge_group run on this SHA (ADR 0036). */
+  mergeGroupCi(headSha: string): Promise<MergeGroupCi>;
   isMaintainer(userId: number): Promise<boolean>;
-  postCheckRun(run: { name: string; head_sha: string; conclusion: "success" | "failure"; output: { title: string; summary: string } }): Promise<void>;
+  /** `pending` posts the run as in progress, so the merge queue waits for a later completed run (ADR 0036). */
+  postCheckRun(run: { name: string; head_sha: string; conclusion: "success" | "failure" | "pending"; output: { title: string; summary: string } }): Promise<void>;
   setLabels(number: number, change: { add: string[]; remove: string[] }): Promise<void>;
   close(number: number, reason: string): Promise<void>;
 }
@@ -69,6 +78,11 @@ export interface HygieneDeps {
   /** `validate` on the merged tree, restricted to changed paths. */
   validateTree(headSha: string, paths: string[]): Promise<Issue[]>;
   repoUrl: string; // https://github.com/<CONTENT_REPO>, from configuration (ADR 0001)
+  /**
+   * ADR 0036: a merge group's `shrincs-gate` also requires the hosted `ci-merge-group` job to pass. The gate posts it in
+   * progress and completes it on the `ci` run's `workflow_run.completed`. Off: the gate decides from the PRs alone.
+   */
+  foldMergeGroupCi?: boolean;
 }
 
 /**
@@ -185,12 +199,40 @@ export interface HygieneResult {
   skipped?: "base-missing";
 }
 
+/**
+ * One check run on the synthetic merge-group SHA: success only when every PR in the batch passes and, with
+ * `foldMergeGroupCi`, the hosted `ci-merge-group` job passed on that SHA (ADR 0036). While that job has not reported,
+ * the run is posted in progress: the queue waits, and its check timeout fails the group if CI never reports.
+ */
+async function gateMergeGroup(deps: HygieneDeps, headSha: string, headRef: string | undefined, res: HygieneResult): Promise<void> {
+  const nums = await deps.github.prsForMergeGroup(headSha, headRef);
+  const decisions = await Promise.all(nums.map((n) => evaluatePr(deps, "merge_group", n)));
+  const failing = decisions.filter((x) => x.decision.conclusion === "failure").map((x) => x.pr.number);
+  res.evaluated = nums;
+  const post = async (ci: MergeGroupCi | "not-folded") => {
+    const conclusion = failing.length > 0 || ci === "failure" ? "failure" : ci === "pending" || ci === "missing" ? "pending" : "success";
+    const lines = [`prs: ${nums.join(", ")}`, `failing: ${failing.join(", ") || "none"}`];
+    if (ci !== "not-folded") lines.push(`${CI_MERGE_GROUP_JOB}: ${ci}`);
+    await deps.github.postCheckRun({
+      name: CHECK_NAME, head_sha: headSha, conclusion,
+      output: { title: `${CHECK_NAME}: merge group`, summary: "```\n" + lines.join("\n") + "\n```" },
+    });
+    return conclusion;
+  };
+  const ci: MergeGroupCi | "not-folded" = deps.foldMergeGroupCi && failing.length === 0 ? await deps.github.mergeGroupCi(headSha) : "not-folded";
+  if ((await post(ci)) !== "pending") return;
+  // The ci run may have finished (and its completed event been handled) while this in-progress run was being posted;
+  // the newest run is the one GitHub counts, so look once more and complete it rather than wait for the timeout.
+  const again = await deps.github.mergeGroupCi(headSha);
+  if (again !== "pending" && again !== "missing") await post(again);
+}
+
 /** Review actions that change which approvals count, so the gate (e.g. `platform-approval-required`) is re-run. */
 export const REVIEW_REEVALUATE = /^pull_request_review\.(?:submitted|dismissed)$/;
 
 /**
- * Entry point for `pull_request.*`, `pull_request_review.submitted|dismissed` and `merge_group.checks_requested`
- * events routed to `hygiene`.
+ * Entry point for `pull_request.*`, `pull_request_review.submitted|dismissed`, `merge_group.checks_requested` and
+ * (with `foldMergeGroupCi`) `workflow_run.completed` events routed to `hygiene`.
  */
 export async function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): Promise<HygieneResult> {
   const res: HygieneResult = { evaluated: [], closed: [], intake: [] };
@@ -210,15 +252,14 @@ export async function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): 
     return res;
   }
   if (event.merge_group) {
-    // One check run on the synthetic merge-group SHA: success only when every PR in the batch passes.
-    const nums = await deps.github.prsForMergeGroup(event.merge_group.head_sha);
-    const decisions = await Promise.all(nums.map((n) => evaluatePr(deps, "merge_group", n)));
-    const failing = decisions.filter((x) => x.decision.conclusion === "failure").map((x) => x.pr.number);
-    res.evaluated = nums;
-    await deps.github.postCheckRun({
-      name: CHECK_NAME, head_sha: event.merge_group.head_sha, conclusion: failing.length === 0 ? "success" : "failure",
-      output: { title: `${CHECK_NAME}: merge group`, summary: "```\n" + `prs: ${nums.join(", ")}\nfailing: ${failing.join(", ") || "none"}` + "\n```" },
-    });
+    await gateMergeGroup(deps, event.merge_group.head_sha, undefined, res);
+    return res;
+  }
+  const w = event.workflow_run;
+  if (w && event.kind === "workflow_run.completed") {
+    // ADR 0036: the `ci` run on a merge group finished, so complete that group's in-progress `shrincs-gate`.
+    if (!deps.foldMergeGroupCi || w.path !== CI_WORKFLOW_PATH || w.event !== "merge_group" || !/^[0-9a-f]{40}$/.test(w.head_sha)) return res;
+    await gateMergeGroup(deps, w.head_sha, w.head_branch, res);
     return res;
   }
   if (!event.pr || !/^pull_request\.(?:opened|reopened|synchronize|edited|ready_for_review|labeled|unlabeled)$/.test(event.kind)) return res;

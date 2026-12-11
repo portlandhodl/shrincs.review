@@ -122,9 +122,19 @@ variable "enable_auto_reviewer" {
 }
 
 variable "require_ci_merge_group" {
-  description = "ADR 0027 (PROPOSED): make ci-merge-group a required check on Ruleset M (enable_github sessions). Default off."
+  description = "ADR 0027: make ci-merge-group a required check on Ruleset M (enable_github sessions). Default off. ADR 0036 replaces it with hygiene_merge_group_ci = \"fold\"."
   type        = bool
   default     = false
+}
+
+variable "hygiene_merge_group_ci" {
+  description = "ADR 0036: \"fold\" makes a merge group's shrincs-gate wait for the hosted ci-merge-group job, so the ruleset needs no hosted check (no fork-run approvals). \"off\" by default."
+  type        = string
+  default     = "off"
+  validation {
+    condition     = contains(["off", "fold"], var.hygiene_merge_group_ci)
+    error_message = "hygiene_merge_group_ci must be \"off\" or \"fold\"."
+  }
 }
 
 variable "enable_github" {

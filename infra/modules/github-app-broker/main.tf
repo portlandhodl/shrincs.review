@@ -71,6 +71,7 @@ locals {
       DISCUSSION_QUEUE_URL       = aws_sqs_queue.discussions.url
       DISCUSSION_RATE_PER_MINUTE = tostring(var.discussion_rate_per_minute)
       DISCUSSION_RATE_PER_HOUR   = tostring(var.discussion_rate_per_hour)
+      MERGE_GROUP_CI             = var.hygiene_merge_group_ci
     }
     "merge-queue" = {
       BROKER_FUNCTION_NAME = "${var.name_prefix}-broker-merge"
