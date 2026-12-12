@@ -218,6 +218,26 @@ export interface Eligibility {
   reason?: string;
 }
 
+/**
+ * Tool names are free text on both sides: tasks say "Python 3" or "regtest node built from PIN-R1-net-node", profiles
+ * say "python" or "regtest". Exact matching hid such tasks from everyone whose profile used another spelling. A tool
+ * is compared by a key: the known tools the protocol names (3.6) and the node a regtest task needs are matched by
+ * keyword, anything else by its lower-case words.
+ */
+const TOOL_KEYWORDS: readonly [RegExp, string][] = [
+  [/\bpython\b|\bpython ?\d/, "python"],
+  [/\bregtest\b/, "regtest"],
+  [/\brust\b|\bcargo\b/, "rust"],
+  [/\blean\b/, "lean"],
+  [/\brocq\b|\bcoq\b/, "rocq"],
+  [/\bbun\b/, "bun"],
+];
+export function toolKey(name: string): string {
+  const s = name.toLowerCase().trim();
+  for (const [re, key] of TOOL_KEYWORDS) if (re.test(s)) return key;
+  return s.replace(/[^a-z0-9]+/g, " ").trim();
+}
+
 export function eligibleFor(ctx: Ctx, p: PersonRow, t: TaskRow, cap: Capability, opts: { probation: boolean; conflicted: boolean }): Eligibility {
   const tier = effectiveTier(ctx, p);
   // Launch switch (ADR 0032): every kind and slot is open to T1+; the task keeps its min_tier for later.
@@ -226,8 +246,9 @@ export function eligibleFor(ctx: Ctx, p: PersonRow, t: TaskRow, cap: Capability,
   if (opts.conflicted && t.kind !== UNSOLICITED) return { ok: false, reason: "conflict" };
   if (opts.probation && isFindingKind(ctx, t.kind)) return { ok: false, reason: "probation" };
   if (t.skill_track !== "general" && !cap.tracks.includes(t.skill_track)) return { ok: false, reason: "track" };
-  const tools = parseJson<string[]>(t.tools, []).filter((x) => x !== "none");
-  if (tools.some((x) => !cap.tools.includes(x))) return { ok: false, reason: "tools" };
+  const have = new Set(cap.tools.map(toolKey));
+  const tools = parseJson<string[]>(t.tools, []).map(toolKey).filter((x) => x !== "none");
+  if (tools.some((x) => !have.has(x))) return { ok: false, reason: "tools" };
   if (t.kind === UNSOLICITED) return { ok: true };
   // ADR 0033: a follow-up's auto task is for others; the asker (subject_authors) cannot claim it.
   // The same holds for an implementer's focus task (`<IMN>#focus`, ADR 0025 item 8) and for a question put to the
@@ -403,6 +424,44 @@ export function isDirected(ctx: Ctx, t: Pick<TaskRow, "kind" | "priority">): boo
   return !Array.isArray(kinds) || kinds.includes(t.kind);
 }
 
+/**
+ * Issue 1155: whether a task's question already has an answer on main: a merged graveyard record or finding whose
+ * subject or task is the task, or one submitted under one of the task's leases.
+ */
+export function answeredOnMain(ctx: Ctx, taskId: string): boolean {
+  const repo = ctx.repo;
+  if (!repo) return false;
+  const leaseIds = new Set(all<{ id: string }>(ctx.db, "SELECT id FROM leases WHERE task = ?", taskId).map((r) => r.id));
+  if (repo.graveyard.some((g) => g.data.subject === taskId || (g.data.lease !== undefined && leaseIds.has(g.data.lease)))) return true;
+  return repo.findings.some((b) => b.finding.data.task === taskId || leaseIds.has(b.finding.data.lease));
+}
+
+/**
+ * Issue 1155: once a question is answered on main and at least this many different people have released it as
+ * already-reported, it leaves the directed class. Below that it stays directed, so a six-slot question can still
+ * collect several independent answers (ADR 0037 amendment).
+ */
+export const ANSWERED_BOUNCES_TO_DEMOTE = 2;
+
+function alreadyReportedBy(ctx: Ctx, taskId: string): number {
+  return get<{ n: number }>(ctx.db, "SELECT COUNT(DISTINCT holder) AS n FROM leases WHERE task = ? AND state = 'released' AND release_reason = 'already-reported'", taskId)?.n ?? 0;
+}
+
+/** Whether a directed question still ranks in the directed class (issue 1155). */
+export function stillDirected(ctx: Ctx, t: TaskRow): boolean {
+  if (!isDirected(ctx, t)) return false;
+  return !(alreadyReportedBy(ctx, t.id) >= ANSWERED_BOUNCES_TO_DEMOTE && answeredOnMain(ctx, t.id));
+}
+
+/**
+ * Issue 1155: whether `person` already had a lease on the task that ended without a submission (released for any
+ * reason, or expired). Next-task does not offer that task to them again; they can still claim it by name. Review
+ * tasks are already excluded for anyone who ever held them (`eligibleFor`).
+ */
+function heldBefore(ctx: Ctx, taskId: string, person: number): boolean {
+  return (get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM leases WHERE task = ? AND holder = ? AND state IN ('released','expired')", taskId, person)?.n ?? 0) > 0;
+}
+
 /** Open, unpaused tasks the dispatcher can hand out now (the standing unsolicited-finding task is claimed by name). */
 function dispatchableTasks(ctx: Ctx): TaskRow[] {
   return all<TaskRow>(ctx.db, "SELECT * FROM tasks WHERE base_state = 'open' AND available_at <= ? AND id != ?", iso(ctx.now()), UNSOLICITED)
@@ -437,6 +496,7 @@ function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[])
   const newcomerTrack = String(ctx.policy.dispatch.newcomer_first_track ?? "general");
   const reasons = new Map<string, number>();
   let eligible: Candidate[] = [];
+  const directedIds = new Set<string>();
   for (const t of dispatchableTasks(ctx)) {
     const review = isReviewKind(ctx, t.kind);
     if (degraded && !review) continue;
@@ -447,17 +507,28 @@ function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[])
       reasons.set(e.reason as string, (reasons.get(e.reason as string) ?? 0) + 1);
       continue;
     }
+    if (!review && heldBefore(ctx, t.id, p.id)) {
+      reasons.set("held-before", (reasons.get("held-before") ?? 0) + 1);
+      continue;
+    }
     const highReview = review && t.kind === "finding-review" && (SEV_RANK[t.subject_severity ?? ""] ?? 0) >= 3;
-    // Classes: 0 high/critical finding review, 1 directed question, 2 other review, 3 newcomer track, 4 the rest.
-    const cls = highReview ? 0 : isDirected(ctx, t) ? 1 : review ? 2 : newcomer && t.skill_track === newcomerTrack ? 3 : 4;
+    // Classes: 0 high/critical finding review, 1 directed question (see stillDirected, issue 1155), 2 other review,
+    // 3 newcomer track, 4 the rest.
+    const directed = stillDirected(ctx, t);
+    if (directed) directedIds.add(t.id);
+    const cls = highReview ? 0 : directed ? 1 : review ? 2 : newcomer && t.skill_track === newcomerTrack ? 3 : 4;
     const onTask = all<{ agent: string }>(ctx.db, "SELECT agent FROM leases WHERE task = ? AND state IN ('active','fulfilled')", t.id).map((r) => parseJson<AgentDeclaration>(r.agent, { model: "" } as AgentDeclaration));
-    eligible.push({ t, cls, ratio: t.slots ? counts.active / t.slots : 0, priority: t.priority, sameFamily: familyClash(fams, onTask), done: t.slots ? counts.fulfilled / t.slots : 0 });
+    // Directed questions count fulfilled slots as load too, so each question gets an answer before any gets a second
+    // (ADR 0037 amendment); other classes keep active leases per slot.
+    const load = directed ? counts.active + counts.fulfilled : counts.active;
+    eligible.push({ t, cls, ratio: t.slots ? load / t.slots : 0, priority: t.priority, sameFamily: familyClash(fams, onTask), done: t.slots ? counts.fulfilled / t.slots : 0 });
   }
   // Review debt (REQ-546): finding-producing kinds blocked until debt is paid, unless waived. The eligible review
-  // candidates are exactly the set `openReviewSlotsFor` counts for a claim. Directed questions are never withheld.
+  // candidates are exactly the set `openReviewSlotsFor` counts for a claim. Directed questions not yet answered on main
+  // (issue 1155) are never withheld.
   if (reviewDebtWithholds(ctx, p, () => eligible.filter((c) => isReviewKind(ctx, c.t.kind)).reduce((s, c) => s + freeSlots(ctx, c.t).length, 0))) {
     const before = eligible.length;
-    eligible = eligible.filter((c) => !isFindingKind(ctx, c.t.kind) || isDirected(ctx, c.t));
+    eligible = eligible.filter((c) => !isFindingKind(ctx, c.t.kind) || directedIds.has(c.t.id));
     if (before !== eligible.length) reasons.set("review-debt", before - eligible.length);
   }
   eligible.sort((a, b) => a.cls - b.cls || a.ratio - b.ratio || b.priority - a.priority || a.sameFamily - b.sameFamily || b.done - a.done || a.t.id.localeCompare(b.t.id));
