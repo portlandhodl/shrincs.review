@@ -196,6 +196,37 @@ describe("auto-review designation", () => {
   });
 });
 
+describe("auto-review of graveyard records (issue 3980)", () => {
+  // One sweep dispatches a limited number of jobs in no fixed order, so sweep until the record's job is out.
+  async function jobFor(s: ReturnType<typeof setup>, object: string) {
+    backfill(s.env.ctx, { kind: "object" }, "operator:test", "bf");
+    for (let i = 0; i < 50 && !s.jobs.some((j) => j.object === object); i++) await dispatch(s.env.ctx);
+    return s.jobs.find((j) => j.object === object)!;
+  }
+
+  it("a null result with no reviews is queued, and a valid designation accepts it and pays null-result-accepted", async () => {
+    const s = setup();
+    const rec = s.env.ctx.repo!.graveyard.find((g) => g.data.id === "GRV-000001")!;
+    expect(rec.data.kind).toBe("null-result");
+    expect(deriveNodeStatus(rec as never, [], deriveCtx(s.env.ctx))).toBe("draft");
+    expect(backfill(s.env.ctx, { kind: "object", dryRun: true }, "operator:test", "r").would_queue).toContain("GRV-000001");
+    const job = await jobFor(s, "GRV-000001");
+    expect(job.kind).toBe("object");
+    expect(job.record._untrusted).toBe(true);
+    await runJob(s.env, job, [verdict(job, { severity: null })]);
+    expect(deriveNodeStatus(rec as never, [], deriveCtx(s.env.ctx))).toBe("accepted");
+    const posted = all<{ event: string; centipoints: number }>(s.env.ctx.db, "SELECT event, centipoints FROM ledger WHERE subject = 'GRV-000001'");
+    expect(posted).toEqual([{ event: "null-result-accepted", centipoints: 100 }]);
+  });
+
+  it("a needs-info designation leaves the null result unpaid", async () => {
+    const s = setup();
+    const job = await jobFor(s, "GRV-000001");
+    await runJob(s.env, job, [verdict(job, { verdict: "needs-info", severity: null })]);
+    expect(all(s.env.ctx.db, "SELECT 1 FROM ledger WHERE subject = 'GRV-000001'")).toEqual([]);
+  });
+});
+
 describe("auto-review prover rule (owner decision 2026-12-11)", () => {
   it("detects proof-related findings from targets, links and pins", () => {
     expect(isProofRelated({ targets: ["SPC-budget", "PRF-wotsc-leaf"] })).toBe(true);

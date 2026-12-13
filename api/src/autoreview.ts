@@ -14,7 +14,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  designationEffect, isProofRelated, deriveFinding, deriveNodeStatus, envelope, parseAutoReviewOutput, type AutoReviewJob, type AutoReviewKind,
+  designationEffect, isProofRelated, deriveFinding, deriveNodeStatus, envelope, parseAutoReviewOutput, reviewedObjects, type AutoReviewJob, type AutoReviewKind,
   type CitationRef, type Designation, type RecordFile, type RepoContent, type Severity,
 } from "@shrincs/checker";
 import { appendAudit } from "./audit.ts";
@@ -144,7 +144,10 @@ function candidates(ctx: Ctx, repo: RepoContent): Candidate[] {
     const st = deriveFinding(b, dctx).state;
     out.push({ kind: "finding", object: id, hash: hashRecord(b.finding as RecordFile<unknown>), open: ["in-review", "reopened", "contested", "escalated-review"].includes(st) });
   }
-  for (const n of repo.nodes as RecordFile<{ id?: string; type?: string }>[]) {
+  // Nodes, and the graveyard records that are paid on acceptance (null results and failed refutations, issue 3980):
+  // a null result gets no object-review task while `null_result_object_reviews_required` is 0, so without this it
+  // could never leave draft.
+  for (const n of reviewedObjects(repo) as RecordFile<{ id?: string; type?: string }>[]) {
     const id = n.data.id;
     if (typeof id !== "string") continue;
     const st = deriveNodeStatus(n as never, repo.reviews.filter((r) => r.data.subject === id), dctx);
@@ -267,7 +270,7 @@ function neighbours(repo: RepoContent, self: string, text: string): AutoReviewJo
 export function buildJob(ctx: Ctx, j: JobRow, budgetMicros: number): AutoReviewJob {
   const repo = ctx.repo;
   if (!repo) throw new Error("no content imported");
-  const rec = (j.kind === "finding" ? repo.findings.find((b) => b.finding.data.id === j.object)?.finding : (repo.nodes as RecordFile<{ id?: string }>[]).find((n) => n.data.id === j.object)) as RecordFile<Record<string, unknown>> | undefined;
+  const rec = (j.kind === "finding" ? repo.findings.find((b) => b.finding.data.id === j.object)?.finding : (reviewedObjects(repo) as RecordFile<{ id?: string }>[]).find((n) => n.data.id === j.object)) as RecordFile<Record<string, unknown>> | undefined;
   if (!rec) throw new Error(`object ${j.object} not in content`);
   const author = Array.isArray(rec.data.authors) && typeof rec.data.authors[0] === "number" ? rec.data.authors[0] : null;
   const text = `---\n${JSON.stringify(rec.data, null, 1)}\n---\n${rec.body}`.slice(0, 120_000);
