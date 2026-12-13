@@ -254,6 +254,17 @@ variable "queue_installation_id" {
   default = ""
 }
 
+variable "read_app_id" {
+  description = "shrincs-review-read App ID. Empty keeps the gate's reads on the queue App."
+  type        = string
+  default     = ""
+}
+
+variable "read_installation_id" {
+  type    = string
+  default = ""
+}
+
 variable "orchestrator_providers" {
   description = "Model providers for the orchestrator (owner decision: Bedrock only today)."
   type        = list(string)

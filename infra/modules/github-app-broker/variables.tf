@@ -34,6 +34,7 @@ variable "app_keys" {
     "bot-1"          = { app = "bot" }
     "orchestrator-1" = { app = "orchestrator" }
     "queue-1"        = { app = "queue" }
+    "read-1"         = { app = "read" }
   }
 }
 
@@ -44,6 +45,7 @@ variable "active_keys" {
     bot          = "bot-1"
     orchestrator = "orchestrator-1"
     queue        = "queue-1"
+    read         = "read-1"
   }
 }
 
@@ -77,6 +79,18 @@ variable "queue_app_id" {
 
 variable "queue_installation_id" {
   description = "Installation ID of shrincs-review-queue on the org (not secret)."
+  type        = string
+  default     = ""
+}
+
+variable "read_app_id" {
+  description = "shrincs-review-read App ID (not secret). Empty keeps the gate's reads on the queue App, or on the bot App when there is no queue App either."
+  type        = string
+  default     = ""
+}
+
+variable "read_installation_id" {
+  description = "Installation ID of shrincs-review-read on the org (not secret)."
   type        = string
   default     = ""
 }

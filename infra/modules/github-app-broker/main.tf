@@ -17,6 +17,10 @@ locals {
 
   # "queue" once both IDs are set (after the key import, key-rotation runbook); "bot" until then.
   queue_app = var.queue_app_id != "" && var.queue_installation_id != "" ? "queue" : "bot"
+  # The gate's reads: their own App once one is configured, else the queue App, else the gate's own token ("bot").
+  # On 2026-12-13 the reads used the queue App's limit up in 22 minutes (04:32 to 04:54 UTC) and the merge-queue
+  # Lambda, which shares that App, could not enqueue until the next hour.
+  read_app = var.read_app_id != "" && var.read_installation_id != "" ? "read" : local.queue_app
 
   hygiene_permissions = merge(
     { contents = "read", checks = "write", issues = "write", pull_requests = "write", discussions = "write" },
@@ -31,11 +35,11 @@ locals {
     # hourly limit the gate needs (2026-12-13: one shared installation limit ran out and the queue froze). The gate
     # stays on the bot App: Ruleset M accepts `shrincs-gate` only from it.
     merge = { enabled = true, app = local.queue_app, caller = aws_iam_role.fn["merge-queue"].arn, mode = "installation-token", permissions = { contents = "write", pull_requests = "write" } }
-    # The gate's reads (GET only) mint from the queue App once one is configured: they then spend that installation's
-    # hourly limit, and the bot App's limit is left for the check runs and comments only it may write (2026-12-13:
-    # the gate alone used 15,000 calls in about half an hour, and merge groups went without a result until the
-    # reset). Read scope only; the repository is public.
-    "hygiene-read" = { enabled = local.queue_app == "queue", app = "queue", caller = aws_iam_role.fn["hygiene"].arn, mode = "installation-token", permissions = { contents = "read", pull_requests = "read" } }
+    # The gate's reads (GET only) mint from another App once one is configured (local.read_app): they then spend
+    # that installation's hourly limit, and the bot App's limit is left for the check runs and comments only it may
+    # write (2026-12-13: the gate alone used 15,000 calls in about half an hour, and merge groups went without a
+    # result until the reset). Read scope only; the repository is public.
+    "hygiene-read" = { enabled = local.read_app != "bot", app = local.read_app, caller = aws_iam_role.fn["hygiene"].arn, mode = "installation-token", permissions = { contents = "read", pull_requests = "read" } }
     reconciler     = { enabled = true, app = "bot", caller = aws_iam_role.fn["reconciler"].arn, mode = "reconciler", permissions = {} }
     sweeper        = { enabled = true, app = "bot", caller = aws_iam_role.fn["sweeper"].arn, mode = "installation-token", permissions = { pull_requests = "write", issues = "write", discussions = "write", checks = "read", contents = "read" } }
     dispatcher     = { enabled = var.enable_runner_fleet, app = "bot", caller = var.callers.dispatcher, mode = "installation-token", permissions = { contents = "read" } }
@@ -50,7 +54,7 @@ locals {
   brokers = { for k, v in local.broker_defs : k => v if v.enabled }
 
   # Key-policy principals allowed to sign with each App's key.
-  signers = { for app in ["bot", "orchestrator", "queue"] : app => [for k, r in aws_iam_role.broker : r.arn if local.brokers[k].app == app] }
+  signers = { for app in ["bot", "orchestrator", "queue", "read"] : app => [for k, r in aws_iam_role.broker : r.arn if local.brokers[k].app == app] }
   # Everything an administrator needs, including GetParametersForImport/ImportKeyMaterial; no Sign/Verify.
   kms_admin_actions = [
     "kms:Create*", "kms:Describe*", "kms:Enable*", "kms:List*", "kms:Put*", "kms:Update*", "kms:Revoke*",
@@ -62,6 +66,7 @@ locals {
     bot          = { app_id = var.bot_app_id, installation_id = var.bot_installation_id }
     orchestrator = { app_id = var.orchestrator_app_id, installation_id = var.orchestrator_installation_id }
     queue        = { app_id = var.queue_app_id, installation_id = var.queue_installation_id }
+    read         = { app_id = var.read_app_id, installation_id = var.read_installation_id }
   }
 
   fn_names = toset(["webhook-ingest", "hygiene", "merge-queue", "reconciler", "sweeper"])
@@ -91,8 +96,8 @@ locals {
       DISCUSSION_QUEUE_URL       = aws_sqs_queue.discussions.url
       DISCUSSION_RATE_PER_MINUTE = tostring(var.discussion_rate_per_minute)
       DISCUSSION_RATE_PER_HOUR   = tostring(var.discussion_rate_per_hour)
-      # Empty when no queue App is configured: the gate then reads with its own token.
-      READ_BROKER_FUNCTION_NAME = local.queue_app == "queue" ? "${var.name_prefix}-broker-hygiene-read" : ""
+      # Empty when neither a read App nor a queue App is configured: the gate then reads with its own token.
+      READ_BROKER_FUNCTION_NAME = local.read_app != "bot" ? "${var.name_prefix}-broker-hygiene-read" : ""
     }
     "merge-queue" = {
       BROKER_FUNCTION_NAME  = "${var.name_prefix}-broker-merge"

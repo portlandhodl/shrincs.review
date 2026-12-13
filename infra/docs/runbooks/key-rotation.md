@@ -16,6 +16,8 @@ Use the admin box in an MFA-backed SSO session, with **no coding agent in the sh
 
 **The queue App** (`shrincs-review-queue`): the `merge` broker signs with `queue-1` once `queue_app_id` and `queue_installation_id` are set. Import the key first, then set the IDs; with them empty the broker stays on the bot App.
 
+**The read App** (`shrincs-review-read`, repository permissions Contents: read and Pull requests: read, no webhook): the `hygiene-read` broker signs with `read-1` once `read_app_id` and `read_installation_id` are set, so the gate's reads stop spending the queue App's hourly limit. Same order as for the queue App: apply (the `read-1` key appears as `PendingImport`), import the key, then set the IDs and apply again. With the IDs empty the reads stay on the queue App.
+
 **Other secrets** are refreshed with `aws secretsmanager put-secret-value` from the admin box:
 - Webhook secret: set the new value on GitHub and in Secrets Manager at the same moment. Expect failed deliveries in between; the reconciler redelivers them.
 - `/internal/events` HMAC key: update Secrets Manager and the web host's copy together.

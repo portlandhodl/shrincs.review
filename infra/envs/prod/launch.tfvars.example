@@ -31,4 +31,8 @@ bot_installation_id      = ""
 # shrincs-review-queue App for the merge-queue broker; leave empty to keep it on the bot App.
 queue_app_id             = ""
 queue_installation_id    = ""
+# shrincs-review-read App for the gate's reads (contents and pull requests, read only); leave empty to keep them on
+# the queue App.
+read_app_id              = ""
+read_installation_id     = ""
 vpc_origin_service_sg_id = ""
