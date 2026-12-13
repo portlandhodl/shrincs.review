@@ -1,38 +1,20 @@
 // Phase 4 operator scripts and isolation suite (03 §5 phase 4; infra/images/runner/CONTRACT.md §2, §6, §7).
 // No AWS: `aws` and the host tools are stubs on PATH. No shellcheck/bats here, so `bash -n` plus behaviour.
-import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+// The two slowest run-phase4.sh cases are in phase4-eligibility.test.ts and phase4-all.test.ts, so they run beside this file.
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { afterAll, describe, expect, it } from "vitest";
 import { parseTestMessage } from "../lambdas/dispatcher/handler.ts";
 import { writeTar } from "../lambdas/result-collector/result.ts";
 import { hostReport, isolationChecks, isolationSummaries, section } from "./phase4/read-result.ts";
+import { awsSandbox, cleanup, OKIID, okManifest, p4, run, stub, tmp } from "./phase4/stub-aws.ts";
 
 const HERE = import.meta.dirname;
 const P4 = join(HERE, "phase4");
 const ISO = join(HERE, "isolation", "check-isolation.sh");
-const roots: string[] = [];
-const tmp = (p: string) => {
-  const d = mkdtempSync(join(tmpdir(), `p4-${p}-`));
-  roots.push(d);
-  return d;
-};
-afterAll(() => {
-  for (const d of roots) rmSync(d, { recursive: true, force: true });
-});
+afterAll(cleanup);
 
-function stub(dir: string, name: string, body: string) {
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, name), `#!/usr/bin/env bash\n${body}\n`);
-  chmodSync(join(dir, name), 0o755);
-}
-
-function run(cmd: string, args: string[], env: Record<string, string>, cwd?: string) {
-  const r = spawnSync(cmd, args, { env, cwd, encoding: "utf8", timeout: 120_000 });
-  return { code: r.status, out: r.stdout ?? "", err: r.stderr ?? "" };
-}
 
 describe("bash -n on every script", () => {
   const scripts = [ISO, ...readdirSync(P4).filter((f) => f.endsWith(".sh")).map((f) => join(P4, f))];
@@ -375,67 +357,8 @@ describe("read-result.ts", () => {
 
 // ---------------------------------------------------------------- run-phase4.sh against a stub aws
 
-type Plain = string | number | boolean | null | Plain[] | { [k: string]: Plain };
-function ddb(v: Plain): unknown {
-  if (typeof v === "string") return { S: v };
-  if (typeof v === "number") return { N: String(v) };
-  if (typeof v === "boolean") return { BOOL: v };
-  if (v === null) return { NULL: true };
-  if (Array.isArray(v)) return { L: v.map(ddb) };
-  return { M: Object.fromEntries(Object.entries(v).map(([k, x]) => [k, ddb(x)])) };
-}
-
-function awsSandbox(rows: Record<string, Record<string, Plain>>, results: Record<string, Buffer> = {}) {
-  const base = tmp("aws");
-  const bin = join(base, "bin");
-  const st = join(base, "state");
-  mkdirSync(join(st, "rows"), { recursive: true });
-  for (const [label, row] of Object.entries(rows)) {
-    writeFileSync(join(st, "rows", `${label}.json`), JSON.stringify({ Item: (ddb({ kind: "job", job_id: `test-p4-${label}-x`, ...row }) as { M: unknown }).M }));
-  }
-  for (const [iid, blob] of Object.entries(results)) writeFileSync(join(st, `result-${iid}.tar.zst`), blob);
-  stub(bin, "aws", `
-S=${JSON.stringify(st)}
-echo "$*" >> "$S/calls.log"
-while [ "\${1:-}" = --region ] || [ "\${1:-}" = --output ]; do shift 2; done
-svc=$1 op=$2; shift 2
-case "$svc $op" in
-  "sqs send-message") echo '{"MessageId":"m-1"}' ;;
-  "iam get-role") echo '{"Role":{"RoleName":"shrincs-runner-io","RoleId":"AROAEXAMPLEROLEID0001"}}' ;;
-  "dynamodb get-item")
-    key=""; while [ $# -gt 0 ]; do [ "$1" = --key ] && key=$2; shift; done
-    for f in "$S"/rows/*.json; do l=$(basename "$f" .json); case "$key" in *"p4-$l-"*) cat "$f"; exit 0 ;; esac; done
-    echo '{}' ;;
-  "s3 cp")
-    src=""; dst=""; for a in "$@"; do case "$a" in s3://*) src=$a ;; --*) ;; *) dst=$a ;; esac; done
-    iid=$(printf '%s' "$src" | sed -n 's|.*/results/AROAEXAMPLEROLEID0001:\\(i-[0-9a-f]*\\)/result.tar.zst$|\\1|p')
-    [ -n "$iid" ] && [ -f "$S/result-$iid.tar.zst" ] || { echo "NoSuchKey $src" >&2; exit 1; }
-    cp "$S/result-$iid.tar.zst" "$dst" ;;
-  "ec2 describe-instances") echo '{"Reservations":[{"Instances":[{"State":{"Name":"terminated"},"MetadataOptions":{"HttpTokens":"required","HttpPutResponseHopLimit":1}}]}]}' ;;
-  "ec2 get-console-output") echo '{"Output":""}' ;;
-  "ec2 terminate-instances") echo '{"TerminatingInstances":[]}' ;;
-  "logs filter-log-events")
-    pat=""; while [ $# -gt 0 ]; do [ "$1" = --filter-pattern ] && pat=$2; shift; done
-    pat=$(printf '%s' "$pat" | tr -d '"')
-    if [ -n "$pat" ] && [ -f "$S/dispatcher.log" ] && grep -qF -- "$pat" "$S/dispatcher.log"; then echo '{"events":[{"message":"x"}]}'; else echo '{"events":[]}'; fi ;;
-  *) echo "stub aws: unhandled $svc $op" >&2; exit 254 ;;
-esac`);
-  const fx = join(base, "fixtures");
-  mkdirSync(fx);
-  writeFileSync(join(fx, "fixtures.txt"), ["ok", "isolation", "sleep", "tarbomb-size", "tarbomb-inodes"].map((n, i) => `${n} ${String(i).repeat(64)} 100`).join("\n") + "\n");
-  writeFileSync(join(base, "tofu.json"), "{}");
-  const env = {
-    PATH: `${bin}:${process.env.PATH ?? ""}`, HOME: base, TOFU_OUTPUT_JSON: join(base, "tofu.json"), FIXTURES_DIR: fx, P4_POLL_SECONDS: "0.1", P4_JOB_TIMEOUT: "5",
-    STAGING_BUCKET: "stg", RESULTS_BUCKET: "res", JOBS_QUEUE_URL: "https://sqs.us-east-1.amazonaws.com/111111111111/shrincs-review-jobs", AWS_REGION: "us-east-1",
-  };
-  return { env, evid: join(base, "evidence"), calls: () => readFileSync(join(st, "calls.log"), "utf8"), dispatcherLog: (t: string) => writeFileSync(join(st, "dispatcher.log"), t) };
-}
-
-const OKIID = "i-0aaaaaaaaaaaaaaa1";
-const okManifest = { schema: "shrincs-result-1", instance_id: OKIID, job_type: "harness-untrusted", status: "passed", exit_code: 0, duration_s: 3 };
 
 describe("run-phase4.sh (stub aws)", () => {
-  const p4 = (args: string[], s: ReturnType<typeof awsSandbox>) => run("bash", [join(P4, "run-phase4.sh"), ...args, "--evidence-dir", s.evid], s.env);
 
   it("ok: DONE/success with a passed result -> PASS, subset pass, evidence written", () => {
     const s = awsSandbox(
@@ -538,33 +461,6 @@ describe("run-phase4.sh (stub aws)", () => {
     expect(b.code).toBe(1);
   });
 
-  it("eligibility: the two expected reasons -> PASS; swapped -> FAIL; missing args -> FAIL", () => {
-    const args = ["eligibility", "--pr", "7", "--approved-sha", "a".repeat(40), "--other-sha", "b".repeat(40), "--author-id", "999999"];
-    const good = awsSandbox({
-      "elig-other": { state: "FAILED", reason: "not-eligible:below-entry-bar" },
-      "elig-approved": { state: "DONE", reason: "eligible:maintainer-approved-sha" },
-    });
-    const r = p4(args, good);
-    expect(r.out).toMatch(/^PASS eligibility /m);
-    expect(r.code).toBe(0);
-    expect(good.calls()).toContain(`"eligibility":{"pr":7,"head_sha":"${"b".repeat(40)}","author_id":999999}`);
-    const bad = awsSandbox({
-      "elig-other": { state: "DONE", reason: "eligible:ok" },
-      "elig-approved": { state: "DONE", reason: "eligible:maintainer-approved-sha" },
-    });
-    expect(p4(args, bad).out).toMatch(/^FAIL eligibility /m);
-    for (const [reason, hint] of [["rejected:not-configured", /no test person configured; set runner_test_person_ids = \[999999\]/], ["rejected:author-not-allowed", /--author-id 999999 is not in runner_test_person_ids/]] as const) {
-      const rej = awsSandbox({});
-      rej.dispatcherLog(`dispatcher: done {"out":["${reason}"]}\n`);
-      const x = p4(args, rej);
-      expect(x.out).toMatch(new RegExp(`^FAIL eligibility dispatcher ${reason}: `, "m"));
-      expect(x.out).toMatch(hint);
-      expect(x.code).toBe(1);
-    }
-    const none = p4(["eligibility"], bad);
-    expect(none.out).toMatch(/^FAIL eligibility needs --pr/m);
-    expect(none.code).toBe(1);
-  }, 90_000); // five stub-aws runs of the script; slow under the full parallel suite
 
   it("inject.sh messages pass the dispatcher's strict parseTestMessage", () => {
     const s = awsSandbox({});
@@ -595,12 +491,4 @@ describe("run-phase4.sh (stub aws)", () => {
     expect(s.calls()).not.toContain("fis start-experiment");
     expect(r.code).toBe(1);
   });
-
-  it("all without a full environment is NO-GO, never GO", () => {
-    const s = awsSandbox({});
-    const r = p4(["all"], s);
-    expect(r.out).toContain("PHASE4 NO-GO");
-    expect(r.out).not.toMatch(/^PHASE4 GO$/m);
-    expect(r.code).toBe(1);
-  }, 120_000);
 });
