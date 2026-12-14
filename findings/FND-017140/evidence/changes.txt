@@ -1,0 +1,15 @@
+One change to verify.clsp of bramcohen/chialisp-shrincs at 285fd6f (line 116): the input
+check "all" becomes "any". The verifier then goes on whenever one of the three conditions
+holds: public key of 48 bytes, message of 32 bytes, non-empty signature.
+
+Effect, measured with a stateful (0-255-0, 548 bytes) and a stateless (0-255-None, 5777
+bytes) fixture: a valid signature verifies against its public key with one byte appended
+(either 0x00 or the key's first byte), because the verifier reads only bytes 0 to 48 of the
+key. A key one byte short and a message one byte longer or shorter are still refused.
+
+Found by a sweep of 268 one-token changes to verify.clsp (numeric constants +-1, = and >
+swapped, raise replaced by nil, all to any, sibling order and parity-bit changes);
+test_shrincs.py caught 252. The other 15 survivors are equivalent (a raise replaced by nil
+still fails the root comparison at the top; substrings longer than the part that is read;
+masked digest fields that keep the same bits; 8-byte index width at depth 64 either way) or
+are the leaf-index range gate already reported in FND-002758. None of them is claimed.
