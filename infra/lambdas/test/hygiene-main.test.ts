@@ -826,8 +826,18 @@ describe("hygiene main", () => {
     const WORDS = ["counter", "fallback", "merkle", "tweak", "chain", "leaf", "root", "index", "nonce", "digest", "batch", "path"];
     const day = (back: number) => new Date(Date.now() - back * 86_400_000).toISOString().slice(0, 10);
     const base = readFileSync(join(FIXTURE, "findings/FND-000005/finding.md"), "utf8");
+    // Findings created from PLAIN_WRITING_FROM (2026-12-14) must open with the five plain-language sections (ADR 0038);
+    // these records are dated relative to today, so they carry a compliant opening ahead of the fixture body.
+    const PLAIN_OPENING = [
+      "## What the text says", "The explainer describes how tall the signing tree is and how many signatures one key can make before the signer has to use the stateless path.",
+      "## The issue", "The wording mixes the height of one layer with the height of the whole tree, so a reader can come away with the wrong signature count.",
+      "## Does it matter", "Only for readers: no implementation follows the explainer, but someone sizing a wallet from it could plan for too few signatures.",
+      "## What would fix it", "Say once that the height is per layer, and give the total count in a separate sentence.",
+      "## Words I introduce", "None.", "",
+    ].join("\n\n");
+    const withPlainOpening = (text: string) => text.replace(/^(---\n[\s\S]*?\n---\n)/, `$1\n${PLAIN_OPENING}\n`);
     /** FND-000005's fixture text as record `id`, created `back` days ago, carrying follow-ups `ns` by the same author. */
-    const finding = (id: string, back: number, ns: number[]) => base
+    const finding = (id: string, back: number, ns: number[]) => withPlainOpening(base)
       .replace("id: FND-000005", `id: ${id}`)
       .replace(/^title: .*$/m, `title: Distinct fixture claim ${id} about ${WORDS[ns[0]! % 12]} handling`)
       .replace(/^created: .*$/m, `created: ${day(back)}`).replace(/^updated: .*$/m, `updated: ${day(back)}`)
