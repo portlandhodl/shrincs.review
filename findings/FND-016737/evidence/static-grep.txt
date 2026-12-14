@@ -1,0 +1,366 @@
+FND-016737 - static evidence: no documented shrincs-rs test supplies auth_len zero
+Pinned tree: XuJiandong/shrincs-rs @ f597f7990635e626f0d550fd2ef45decfc6fb2c6 (PIN-R1-famB-rs, paths empty)
+Read-only inspection: no cargo command was run.
+
+1. Pin
+   $ git rev-parse HEAD
+   f597f7990635e626f0d550fd2ef45decfc6fb2c6
+
+2. The guard
+   $ nl -ba src/shrincs.rs | sed -n '462,500p'
+   462	/// Verify a stateful signature. `no_std`-safe. Returns `false` on any error.
+   463	pub fn verify_stateful<P: Params>(message: &[u8], sig: &[u8], pk: &PublicKey) -> bool {
+   464	    if sig.len() < P::N + P::WOTS_SIGN_LEN {
+   465	        return false;
+   466	    }
+   467	
+   468	    let mut adrs: Adrs = [0u8; 32];
+   469	    let sl = &sig[..P::N];
+   470	    let uxmss_sig = &sig[P::N..];
+   471	
+   472	    let auth_len = sig.len() - P::N - P::WOTS_SIGN_LEN;
+   473	    if !auth_len.is_multiple_of(P::N) {
+   474	        return false;
+   475	    }
+   476	
+   477	    let q_raw = (auth_len / P::N) as u32;
+   478	    if q_raw < 1 || q_raw > P::HSF as u32 {
+   479	        return false;
+   480	    }
+   481	
+   482	    let last_sf_level = q_raw == P::HSF as u32;
+   483	
+   484	    let hash_ctx = base_ctx(&pk.seed);
+   485	
+   486	    for j in 0..if last_sf_level { 2 } else { 1 } {
+   487	        let q_attempt = if last_sf_level {
+   488	            P::HSF as u32 + j
+   489	        } else {
+   490	            q_raw
+   491	        };
+   492	
+   493	        let wots_sig = &uxmss_sig[..P::WOTS_SIGN_LEN];
+   494	        let auth = &uxmss_sig[P::WOTS_SIGN_LEN..];
+   495	        let sf = match uxmss::uxmss_pk_from_sig::<P>(
+   496	            wots_sig, auth, message, &pk.root, &hash_ctx, &mut adrs, q_attempt,
+   497	        ) {
+   498	            Ok(x) => x,
+   499	            Err(_) => continue,
+   500	        };
+
+3. Sizes and parameters
+   $ nl -ba src/constants.rs | sed -n '106,122p;232,243p'
+   106	    /// Total length (bytes) of a WOTS+C signature:
+   107	    /// `R_LEN` (the randomizer `r`) + 4 (the counter `ctr`) + `L * N` (the
+   108	    /// `L` chains, each an `N`-byte node).
+   109	    const WOTS_SIGN_LEN: usize = Self::R_LEN + 4 + Self::L * Self::N;
+   110	
+   111	    /// Total length (bytes) of one XMSS signature: a WOTS+C signature plus an
+   112	    /// authentication path of `H_PRIME` nodes.
+   113	    const XMSS_SIGN_LEN: usize = Self::WOTS_SIGN_LEN + Self::H_PRIME * Self::N;
+   114	
+   115	    /// Total length (bytes) of a PORS+FP signature:
+   116	    /// `R_LEN` (`r`) + `K * N` (revealed chain secrets) + `M_MAX * N`
+   117	    /// (the fixed-size octopus authentication path, zero-padded to maximum).
+   118	    const PORS_SIGN_LEN: usize = Self::R_LEN + (Self::K + Self::M_MAX) * Self::N;
+   119	
+   120	    /// Maximum size (bytes) of a **stateful** signature: the `N`-byte `sl`
+   121	    /// prefix plus a full stateful tree signature at height `HSF`.
+   122	    const MAX_SF_SIZE: usize = Self::N + Self::WOTS_SIGN_LEN + Self::HSF * Self::N;
+   232	impl Params for SHRINCS_B32 {
+   233	    const W: usize = 256;
+   234	    const L: usize = 16;
+   235	    const SWN: usize = 2040;
+   236	    const HSF: usize = 210;
+   237	    const HSL: usize = 32;
+   238	    const D: usize = 4;
+   239	    const T: usize = 109571;
+   240	    const B: usize = 17;
+   241	    const K: usize = 11;
+   242	    const M_MAX: usize = 111;
+   243	    const MARGIN: usize = 10;
+   $ nl -ba src/shrincs.rs | sed -n '109,115p;193,198p'
+   109	pub(crate) fn base_ctx(pk_seed: &[u8]) -> Sha256Ctx {
+   110	    let adrs = [0u8; 32];
+   111	    Sha256Ctx::new()
+   112	        .add_to_ctx(pk_seed)
+   113	        .add_to_ctx(&adrs)
+   114	        .add_to_ctx(&adrs[..16])
+   115	}
+   193	    }
+   194	
+   195	    let q = state.q + 1;
+   196	    if q > (P::HSF + 1) as u32 {
+   197	        return Err(Error::InvalidSignatureNumber);
+   198	    }
+
+4. Dispatch
+   $ nl -ba src/shrincs.rs | sed -n '609,619p'
+   609	/// Verify a signature, dispatching on its length. `no_std`-safe.
+   610	///
+   611	/// Signatures up to [`Params::MAX_SF_SIZE`] bytes are treated as stateful;
+   612	/// larger ones as stateless.
+   613	pub fn verify<P: Params>(message: &[u8], sig: &[u8], pk: &PublicKey) -> bool {
+   614	    if sig.len() <= P::MAX_SF_SIZE {
+   615	        verify_stateful::<P>(message, sig, pk)
+   616	    } else {
+   617	        verify_stateless::<P>(message, sig, pk)
+   618	    }
+   619	}
+
+5. The panic site
+   $ nl -ba src/uxmss.rs | sed -n '100,135p'
+   100	pub fn uxmss_pk_from_sig<P: Params>(
+   101	    wots_sig: &[u8],
+   102	    auth: &[u8],
+   103	    message: &[u8],
+   104	    pk_root: &[u8],
+   105	    hash_ctx: &Sha256Ctx,
+   106	    adrs: &mut Adrs,
+   107	    q: u32,
+   108	) -> Result<Node, wots_c::Error> {
+   109	    set_layer_address(adrs, 0);
+   110	    set_tree_address(adrs, 0, 0);
+   111	    let mut node =
+   112	        wots_c::wots_pk_from_sig::<P>(wots_sig, message, pk_root, hash_ctx, adrs, q, true, false)?;
+   113	
+   114	    set_type_and_clear(adrs, SF_TREE);
+   115	    if q <= P::HSF as u32 {
+   116	        set_tree_height(adrs, P::HSF as u32 - (q - 1));
+   117	        set_tree_index(adrs, 0);
+   118	
+   119	        let ctx = hash_ctx
+   120	            .add_to_ctx(adrs)
+   121	            .add_to_ctx(&node)
+   122	            .add_to_ctx(&auth[..P::N]);
+   123	        sha256_finalize(&ctx, &mut node);
+   124	
+   125	        for i in 1..q as usize {
+   126	            set_tree_height(adrs, P::HSF as u32 - (q - 1 - i as u32));
+   127	            set_tree_index(adrs, 0);
+   128	
+   129	            let base = i * P::N;
+   130	            let ctx = hash_ctx
+   131	                .add_to_ctx(adrs)
+   132	                .add_to_ctx(&auth[base..base + P::N])
+   133	                .add_to_ctx(&node);
+   134	            sha256_finalize(&ctx, &mut node);
+   135	        }
+
+6. The grind check the counterexample must satisfy
+   $ nl -ba src/wots_c.rs | sed -n '381,420p'
+   381	pub fn wots_pk_from_sig<P: Params>(
+   382	    sig: &[u8],
+   383	    message: &[u8],
+   384	    pk_root: &[u8],
+   385	    hash_ctx: &Sha256Ctx,
+   386	    adrs: &mut Adrs,
+   387	    keypair: u32,
+   388	    sf: bool,
+   389	    is_internal: bool,
+   390	) -> Result<Node, Error> {
+   391	    let (wots_hash, wots_pk, _wots_prf) = types(sf);
+   392	    let h_msg_type = if sf { SF_H_MSG } else { SL_H_MSG };
+   393	
+   394	    // NOTE: `r` is read to bound the signature layout, but for *internal*
+   395	    // signatures (XMSS hypertree chaining) the digest is the raw chained
+   396	    // message and `r` is not cryptographically bound — matching the C++
+   397	    // reference exactly.
+   398	    let mut r = [0u8; 32];
+   399	    r.copy_from_slice(&sig[..P::R_LEN]);
+   400	    let offset0 = P::R_LEN;
+   401	
+   402	    let ctr = u32::from_be_bytes(sig[offset0..offset0 + 4].try_into().unwrap());
+   403	    let mut offset = offset0 + 4;
+   404	
+   405	    let mut digest = Node::default();
+   406	    if is_internal {
+   407	        digest.copy_from_slice(&message[..P::N]);
+   408	    } else {
+   409	        set_type_and_clear(adrs, h_msg_type);
+   410	        let ctx = hash_ctx
+   411	            .add_to_ctx(adrs)
+   412	            .add_to_ctx(&r)
+   413	            .add_to_ctx(pk_root)
+   414	            .add_to_ctx(message);
+   415	        sha256_finalize(&ctx, &mut digest);
+   416	    }
+   417	
+   418	    let msg =
+   419	        wots_digest::<P>(&digest, hash_ctx, ctr, adrs, keypair, sf).ok_or(Error::DigestInvalid)?;
+   420	
+   $ nl -ba src/wots_c.rs | sed -n '266,299p'
+   266	/// Recompute and validate the WOTS+C digest for a single counter (`no_std`).
+   267	///
+   268	/// Returns `Some(digits)` (an `L`-byte `Vec`) when the digit sum equals `SWN`.
+   269	pub fn wots_digest<P: Params>(
+   270	    message: &[u8],
+   271	    hash_ctx: &Sha256Ctx,
+   272	    ctr: u32,
+   273	    adrs: &mut Adrs,
+   274	    keypair: u32,
+   275	    sf: bool,
+   276	) -> Option<Vec<u8>> {
+   277	    let grind_type = if sf { SF_WOTS_GRIND } else { SL_WOTS_GRIND };
+   278	
+   279	    set_type_and_clear(adrs, grind_type);
+   280	    set_key_pair_address(adrs, keypair);
+   281	
+   282	    let ctx = hash_ctx
+   283	        .add_to_ctx(adrs)
+   284	        .add_to_ctx(message)
+   285	        .add_to_ctx(&ctr.to_be_bytes());
+   286	
+   287	    let mut res = Node::default();
+   288	    sha256_finalize(&ctx, &mut res);
+   289	
+   290	    let mut msg = vec![0u8; P::L];
+   291	    base_w::<P>(&res, &mut msg);
+   292	
+   293	    let sum: u32 = msg.iter().map(|&b| b as u32).sum();
+   294	    if sum == P::SWN as u32 {
+   295	        Some(msg)
+   296	    } else {
+   297	        None
+   298	    }
+   299	}
+
+7. The suite
+   $ nl -ba README.md | sed -n '183,195p'
+   183	## Testing
+   184	
+   185	```bash
+   186	cargo test --release        # unit tests + tests/ (KAT suites excluded by default)
+   187	cargo build --no-default-features --target riscv64imac-unknown-none-elf  # no_std on a bare-metal target
+   188	```
+   189	
+   190	The KAT suites (`tests/kat.rs`) are **not** run by default: they are gated
+   191	behind the `kat-tests` cargo feature and must be enabled explicitly:
+   192	
+   193	```bash
+   194	cargo test --release --features kat-tests  # KAT pass/fail suites (all 3 parameter sets)
+   195	```
+   $ nl -ba .github/workflows/ci.yml | sed -n '47,51p'
+    47	      - name: cargo build --no-default-features (no_std)
+    48	        run: cargo build --no-default-features --target riscv64imac-unknown-none-elf
+    49	
+    50	      - name: cargo test --release
+    51	        run: cargo test --release
+   $ grep -rn '#\[ignore\]|#\[should_panic\]' tests/ src/
+   (none)
+
+8. Every test that reaches the guard
+   $ nl -ba tests/tests.rs | sed -n '96,126p;137,161p'
+    96	
+    97	#[test]
+    98	fn uxmss_sign_verify_all_variants() {
+    99	    uxmss_sign_verify::<SHRINCS_L>();
+   100	    uxmss_sign_verify::<SHRINCS_B>();
+   101	    uxmss_sign_verify::<SHRINCS_B32>();
+   102	}
+   103	
+   104	fn uxmss_sign_verify<P: Params>() {
+   105	    let message = vec![0u8; 32];
+   106	    let hash_ctx = test_hash_ctx();
+   107	    let mut adrs: Adrs = [0u8; 32];
+   108	
+   109	    let signature = uxmss::uxmss_sign::<P>(
+   110	        &message, &ZERO_SEED, &ZERO_SEED, &ZERO_SEED, &ZERO_SEED, &hash_ctx, &mut adrs, 2,
+   111	    )
+   112	    .unwrap();
+   113	    let pkey = uxmss::uxmss_pk_from_sig::<P>(
+   114	        &signature[..P::WOTS_SIGN_LEN],
+   115	        &signature[P::WOTS_SIGN_LEN..],
+   116	        &message,
+   117	        &ZERO_SEED,
+   118	        &hash_ctx,
+   119	        &mut adrs,
+   120	        2,
+   121	    )
+   122	    .unwrap();
+   123	    let root = uxmss::uxmss_root::<P>(&ZERO_SEED, &hash_ctx, &mut adrs);
+   124	
+   125	    assert_eq!(pkey, root);
+   126	}
+   137	#[test]
+   138	fn stateful_sign_verify_all_variants() {
+   139	    stateful_sign_verify::<SHRINCS_L>();
+   140	    stateful_sign_verify::<SHRINCS_B>();
+   141	    stateful_sign_verify::<SHRINCS_B32>();
+   142	}
+   143	
+   144	fn stateful_sign_verify<P: Params>() {
+   145	    let mut pk = shrincs_api::PublicKey::default();
+   146	    let mut sk = shrincs_api::SecretKey::default();
+   147	    let mut state = shrincs_api::State::default();
+   148	
+   149	    shrincs_api::key_gen::<P>(&mut pk, &mut sk, &mut state).unwrap();
+   150	
+   151	    let message = vec![0u8; 32];
+   152	
+   153	    // q = 1
+   154	    let sig = shrincs_api::sign_stateful::<P>(&message, &mut sk, &mut state).unwrap();
+   155	    assert!(shrincs_api::verify::<P>(&message, &sig, &pk));
+   156	
+   157	    // q = 10
+   158	    state.q = 10;
+   159	    let sig = shrincs_api::sign_stateful::<P>(&message, &mut sk, &mut state).unwrap();
+   160	    assert!(shrincs_api::verify::<P>(&message, &sig, &pk));
+   161	
+
+9. Mutation and counterexample
+   Mutation (one conjunct): src/shrincs.rs L478
+
+     if q_raw < 1 || q_raw > P::HSF as u32 {
+   ->
+     if q_raw > P::HSF as u32 {
+
+   Documented run: cargo test --release (README.md L186, ci.yml L50-51)
+     exactly 10 tests: src/hash.rs L170, L193; tests/tests.rs L31, 57, 97,
+     128, 137, 187, 208, 259. No #[ignore].
+     Guard reached by:
+       stateful_sign_verify_all_variants -> q = 1 then q = 10 (L153-160)
+       uxmss_sign_verify_all_variants    -> q = 2        (L109-121)
+     Nothing supplies auth_len = 0.
+
+   Sizes at SHRINCS_B32 (constants.rs L232-243):
+     WOTS_SIGN_LEN = 32 + 4 + 16*16 = 292
+     N + WOTS      = 308
+     MAX_SF_SIZE   = 16 + 292 + 210*16 = 3668
+
+   Counterexample (308 bytes):
+     sl   16 bytes : 00..00
+     r    32 bytes : 00..00
+     ctr   4 bytes : 00 00 03 0d
+     tips 256 bytes: 00..00   (16 chain tips)
+
+     verify::<SHRINCS_B32>: 308 <= 3668 -> verify_stateful   L614
+     L464: 308 < 308 false -> pass
+     L472-475: auth_len = 0, 0 % 16 == 0 -> pass
+     L477: q_raw = 0
+     pin  : L478 true -> false
+     mutant: q_attempt = 0, auth = uxmss_sig[292..] empty
+
+   Grind (public, attacker-chosen r and ctr):
+     H_msg = SHA-256( base_ctx(pk.seed) || adrs(type=0x04)
+                      || r || pk.root || b"m" )[..16]
+           = d7e8785f9452e30f4a0c5a845803a56c
+     digits = SHA-256( base_ctx(pk.seed) || adrs(type=0x03, keypair=0)
+                       || H_msg || 0000030d )[..16]
+            = e9fa09d33f1347b8229315c7fab13577
+     sum(bytes) = 2040 = SWN -> wots_digest returns Some(digits)
+
+   Then uxmss.rs L115 (0 <= 210), L116 HSF - (0 - 1):
+     release build wraps to 211; overflow-checked builds panic here.
+     L122 evaluates &auth[..16] on a zero-length slice:
+     panic: range end index 16 out of range for slice of length 0
+
+   Duplicate screen: findings, reviews, coverage notes and graveyard on main
+   for q_raw, auth_len, HSF, shrincs-rs:
+     FND-005874  minimum length at L464 (308-byte signature is the shortest
+                 accepted one; never reaches L478)
+     FND-004958  exported-module panics; cites L463-480 as the negative
+                 control, does not examine tests or propose removing it
+     FND-000783  different path
+   Open-PR corpus (1,394 records): no record of q_raw, auth_len = 0, or this
+   signature.
