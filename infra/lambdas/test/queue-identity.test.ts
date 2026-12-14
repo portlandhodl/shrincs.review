@@ -83,13 +83,17 @@ describe("isQueueTip", () => {
   });
 
   it("never clears a PR write on a partial listing or API failure", async () => {
+    // A `next` link that never ends is a listing it cannot finish (QUEUE_REF_MAX_PAGES), so it fails closed.
     for (const response of [
-      jsonResponse([], 200, { link: '<https://api.github.com/next>; rel="next"' }),
-      jsonResponse(Array(100).fill({ object: { sha } })),
-      jsonResponse([{ object: {} }]),
-      jsonResponse({}, 403),
+      () => jsonResponse([], 200, { link: '<https://api.github.com/next>; rel="next"' }),
+      () => jsonResponse([{ object: {} }]),
+      () => jsonResponse({}, 403),
     ]) {
-      await expect(isQueueTip(client(() => response), head)).rejects.toThrow();
+      await expect(isQueueTip(client(response), head)).rejects.toThrow();
     }
+  });
+
+  it("treats a page without a next link as the whole listing, even with exactly 100 refs", async () => {
+    await expect(isQueueTip(client(() => jsonResponse(Array(100).fill({ object: { sha } }))), head)).resolves.toBe(false);
   });
 });

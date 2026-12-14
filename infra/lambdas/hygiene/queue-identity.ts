@@ -1,3 +1,4 @@
+import { parseLink } from "../lib/github.ts";
 import type { GitHubClient } from "../lib/github.ts";
 
 const oid = /^[0-9a-f]{40}$/;
@@ -75,15 +76,27 @@ export async function liveQueueHead(gh: GitHubClient, group: QueueGroup): Promis
   return oid.test(pr.headRefOid) && pr.headRefOid !== group.sha ? pr.headRefOid : undefined;
 }
 
+/**
+ * Pages of queue refs read before giving up. GitHub keeps one `gh-readonly-queue` ref per merge group it is building
+ * or waiting to merge, so a queue that builds 30 and merges 30 groups at a time already holds about 100 refs; with
+ * one page the check failed closed for every PR whenever that happened (2026-12-14, ~600 refused gates).
+ */
+export const QUEUE_REF_MAX_PAGES = 10;
+
 /** Guard PR check writes: a partial queue listing cannot establish that a SHA is safe. */
 export async function isQueueTip(gh: GitHubClient, sha: string): Promise<boolean> {
   const path = `/repos/${gh.repo}/git/matching-refs/heads/gh-readonly-queue/main/`;
-  const { data, headers } = await gh.request<{ object: { sha: string } }[]>("GET", path, { query: { per_page: 100 } });
-  if (!Array.isArray(data)) throw new Error("Invalid merge queue ref listing");
-  for (const ref of data) {
-    if (!oid.test(ref.object.sha)) throw new Error("Invalid merge queue ref SHA");
-    if (ref.object.sha === sha) return true;
+  let next: string | undefined;
+  for (let page = 0; page < QUEUE_REF_MAX_PAGES; page++) {
+    const { data, headers } = await gh.request<{ object: { sha: string } }[]>("GET", path, next ? { url: next } : { query: { per_page: 100 } });
+    if (!Array.isArray(data)) throw new Error("Invalid merge queue ref listing");
+    for (const ref of data) {
+      if (!oid.test(ref.object.sha)) throw new Error("Invalid merge queue ref SHA");
+      if (ref.object.sha === sha) return true;
+    }
+    // The listing pages with Link headers: no `next` means every ref has been seen.
+    next = parseLink(headers.get("link")).next;
+    if (!next) return false;
   }
-  if (headers.has("link") || data.length >= 100) throw new Error("Incomplete merge queue ref listing");
-  return false;
+  throw new Error("Incomplete merge queue ref listing");
 }
