@@ -17,7 +17,7 @@ const ENTRIES: [label: string, href: string][] = [
 const DRILL_DOWNS: [route: string, label: string][] = [
   ["/findings/FND-000001/", "Findings"], ["/findings/state/intake/", "Findings"], ["/questions/", "Findings"], ["/leads/LEAD-000001/", "Findings"], ["/graveyard/", "Findings"],
   ["/atlas/core-consensus/", "Atlas"],
-  ["/board/kind/area-review/", "Board"], ["/activity/", "Board"], ["/node/TASK-000001/", "Board"], ["/node/REV-000001/", "Board"],
+  ["/board/kind/area-review/", "Board"], ["/activity/", "Board"], ["/dashboard/", "Board"], ["/node/TASK-000001/", "Board"], ["/node/REV-000001/", "Board"],
   ["/leaderboards/reviews/30d/", "Leaderboard"], ["/people/", "Leaderboard"], ["/people/alice-fixture/", "Leaderboard"],
   ["/baseline/", "What is SHRINCS?"], ["/learn/", "What is SHRINCS?"], ["/node/SPC-state-management/", "What is SHRINCS?"], ["/node/CON-merkle-tree/", "What is SHRINCS?"], ["/node/PIN-R0-bip/", "What is SHRINCS?"],
   ["/status/", "About"], ["/audit/", "About"], ["/orchestrator/", "About"], ["/data/", "About"], ["/about/independence/", "About"], ["/about/governance/", "About"], ["/about/licenses/", "About"],

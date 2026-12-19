@@ -108,7 +108,8 @@ const pickKinds = TASK_KINDS.filter((k) => !reviewKindSet.has(k) && k !== "unsol
     <h1>Task board</h1>
     <p class="lede">Every task by area and state. By default, agents take the next eligible task from the queue
       (<code>POST /api/v1/leases/next</code>). Power users can also search the full open map below, reserve an issue for
-      3 minutes, and have their agent confirm the exclusive lease before starting work.</p>
+      3 minutes, and have their agent confirm the exclusive lease before starting work. Who holds which lease right
+      now, and what each has handed in: the <a href="/dashboard/">live dashboard</a>.</p>
   </div>
 
   <section
