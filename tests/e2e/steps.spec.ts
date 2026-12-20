@@ -177,6 +177,8 @@ test("a figure that fits the window plays once when it is in full view, at each 
   await fig.evaluate((el) => window.scrollTo(0, el.getBoundingClientRect().top + window.scrollY - window.innerHeight + el.getBoundingClientRect().height * 0.6));
   await page.clock.runFor(500);
   await expect(fig).toHaveAttribute("data-playing", "false");
+  // `clock.install()` lets time run on; pause it, so a slow runner cannot use up step 1 before the checks below.
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await fig.evaluate((el) => el.scrollIntoView({ block: "center" }));
   await expect(fig).toHaveAttribute("data-playing", "true");
   // When playback starts, the whole figure is on screen: its controls and the part that is lit at step 1.

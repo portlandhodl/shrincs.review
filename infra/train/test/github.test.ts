@@ -98,8 +98,8 @@ describe("GitHub client rate limits", () => {
 
   it.effect("retries transient empty 200 GraphQL bodies and turns exhausted empty bodies into a typed GraphQL error", () => Effect.gen(function* () {
     const recoveryAnswers = [
-      new Response("null", { status: 200 }),
-      new Response(JSON.stringify({ data: null, errors: null }), { status: 200 }),
+      new Response("", { status: 200 }),
+      new Response(JSON.stringify({ data: null, errors: [{ type: "INTERNAL", message: "Something went wrong" }] }), { status: 200 }),
       new Response(JSON.stringify({ data: { rateLimit: { cost: 5, remaining: 4995, resetAt: "x" }, ok: true } }), { status: 200 }),
     ];
     const recoverLayer = TrainGitHub.layer({
@@ -140,10 +140,14 @@ describe("GitHub client rate limits", () => {
     const r1 = yield* exhaust(() => new Response("null", { status: 200 }));
     const r2 = yield* exhaust(() => new Response(JSON.stringify({ data: null, errors: null }), { status: 200 }));
     const r3 = yield* exhaust(() => new Response(JSON.stringify({ errors: [null] }), { status: 200 }));
-    expect([r1, r2, r3]).toMatchObject([
+    const r4 = yield* exhaust(() => new Response("{\"data\":", { status: 200 }));
+    const r5 = yield* exhaust(() => new Response(JSON.stringify({ errors: [{ type: "SERVICE_UNAVAILABLE" }] }), { status: 200 }));
+    expect([r1, r2, r3, r4, r5]).toMatchObject([
       { calls: 4, err: { _tag: "TrainGitHub.GraphQLError", message: "empty GraphQL response" } },
       { calls: 4, err: { _tag: "TrainGitHub.GraphQLError", message: "empty GraphQL response" } },
       { calls: 4, err: { _tag: "TrainGitHub.GraphQLError", message: "empty GraphQL response" } },
+      { calls: 4, err: { _tag: "TrainGitHub.GraphQLError", message: "empty GraphQL response" } },
+      { calls: 4, err: { _tag: "TrainGitHub.GraphQLError", message: "SERVICE_UNAVAILABLE" } },
     ]);
   }));
 

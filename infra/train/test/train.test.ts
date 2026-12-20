@@ -1305,6 +1305,57 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(calls).toBe(2);
   });
 
+  it("drops older-ID batch PRs blamed via already-merged main records without blind bisection", async () => {
+    setup([1, 2, 3, 4], {
+      1: { "graveyard/GRV-076289.md": "grv 1\n" },
+      2: { "graveyard/GRV-076000.md": "grv 2\n" },
+    });
+    let calls = 0;
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (batch: Batch) => Effect.sync(() => {
+          calls++;
+          const nums = batch.entries.map((e) => e.number);
+          const lines: string[] = [];
+          if (nums.includes(1)) {
+            // PR 1 sits at index 0 (older PR) with lower ID GRV-076289 colliding with already-merged GRV-082242 on main.
+            lines.push(
+              "error graveyard/GRV-082242.md: [follow-up.duplicate] follow_ups[1] (LEAD-auto-GRV-082242-2) duplicates LEAD-auto-GRV-076289-1; link to it in your notes instead",
+            );
+          }
+          if (nums.includes(2)) {
+            // PR 2 adds an older-dated record GRV-076000 that causes an already-merged finding on main to fail prior-work.citation-required.
+            lines.push(
+              "error findings/FND-130000/finding.md: [prior-work.citation-required] target IMP-ext-p521 already has prior swarm records (GRV-076000); cite at least one",
+            );
+          }
+          return lines.length > 0
+            ? { ok: false, steps: [{ name: "validate" as const, ok: false, code: 1, ms: 1, tail: lines.join("\n") }] }
+            : passOutcome;
+        }),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1), pull(2), pull(3), pull(4)]), { checks: checksLayer });
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(r.pushed?.prs).toEqual([3, 4]);
+    expect((r.batch?.dropped ?? []).map((d) => ({ number: d.number, reason: d.reason }))).toEqual([
+      { number: 1, reason: "checks-failed" },
+      { number: 2, reason: "checks-failed" },
+    ]);
+    expect(r.batch?.dropped[0]?.detail).toContain("graveyard/GRV-082242.md: [follow-up.duplicate]");
+    expect(r.batch?.dropped[1]?.detail).toContain("findings/FND-130000/finding.md: [prior-work.citation-required]");
+    // The first batch run, one solo check for the citation error, and the clean rebuild: no blind halving.
+    expect(calls).toBe(3);
+    expect(r.batch?.rebuilds).toBe(1);
+  });
+
   it("defers 30-minute full rescan while a full batch is already ready, then rescans at the 2-hour cap", async () => {
     setup([1, 2, 3]);
     const allPulls = [

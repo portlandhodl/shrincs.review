@@ -286,10 +286,17 @@ export const layer = (options: GitHubOptions = {}) =>
               continue;
             }
             if (!res.ok) return yield* failedResponse(res, "/graphql");
-            const rawBody = yield* Effect.tryPromise({
-              try: () => res.json() as Promise<unknown>,
+            const rawText = yield* Effect.tryPromise({
+              try: () => res.text(),
               catch: (cause) => new GitHubTransportError({ url: "https://api.github.com/graphql", cause }),
             });
+            // An empty or truncated 200 body does not parse: it counts as an empty answer and is retried below.
+            let rawBody: unknown = null;
+            try {
+              rawBody = JSON.parse(rawText);
+            } catch {
+              rawBody = null;
+            }
             // GitHub can answer 200 with a null or non-object body (incident 2026-12-17: `body.errors` on null threw a
             // TypeError that failed 25 cycles; incident 2026-12-20: deep full scans hit transient empty 200 bodies).
             // Retry empty/null bodies under the shared retry policy so scans keep their cursor instead of restarting.
@@ -334,6 +341,16 @@ export const layer = (options: GitHubOptions = {}) =>
                   path: "/graphql",
                   message,
                   waitMs: rateLimitWaitMs(res.headers, nowMs),
+                });
+              }
+              // GitHub's own transient failures inside a 200 envelope get the same budget as a 5xx.
+              if (fatalErrors.every((e) => e.type === "INTERNAL" || e.type === "SERVICE_UNAVAILABLE")) {
+                return yield* new GitHubRetryableResponse({
+                  kind: "empty-graphql",
+                  status: res.status,
+                  path: "/graphql",
+                  message,
+                  waitMs: 0,
                 });
               }
               return yield* new GitHubGraphQLError({ message });
