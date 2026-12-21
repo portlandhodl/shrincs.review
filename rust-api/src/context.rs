@@ -100,6 +100,15 @@ pub struct Content {
     pub repo_root: Arc<str>,
 }
 
+/// Frees replaced content on a thread of its own. The last reference to a checkout's records takes a second or more to free
+/// (4 GB of them in production), and whoever puts new content in force holds the writer meanwhile.
+fn drop_later(old: Content) {
+    if let Err(e) = std::thread::Builder::new().name("content-drop".into()).spawn(move || drop(old)) {
+        // The closure, and the content in it, is freed here.
+        drop(e);
+    }
+}
+
 /// The clock and the random sources. The replay answers all three from the trace.
 pub trait Host: Send + Sync {
     fn now(&self) -> Ms;
@@ -477,7 +486,9 @@ impl App {
         }
         drop(announced);
         drop(old_next);
-        drop(old_content);
+        if let Some(old) = old_content {
+            drop_later(old);
+        }
         out
     }
 
@@ -497,7 +508,9 @@ impl App {
         } else {
             None
         };
-        drop(old_content);
+        if let Some(old) = old_content {
+            drop_later(old);
+        }
         Ok(())
     }
 }

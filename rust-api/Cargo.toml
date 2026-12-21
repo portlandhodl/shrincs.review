@@ -31,6 +31,11 @@ harness = false
 name = "snapshot_time"
 path = "load/snapshot_time.rs"
 
+# How long a content-sync import holds the writer, on a copy of a database.
+[[example]]
+name = "import_time"
+path = "load/import_time.rs"
+
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "io-util", "sync", "time", "process"] }

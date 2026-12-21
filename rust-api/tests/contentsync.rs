@@ -110,7 +110,7 @@ fn setup_with(w: With) -> Setup {
     let opts = ContentSyncOptions {
         state_dir: tmp.join("content"), fetcher: w.fetcher.unwrap_or(f.clone()), log: Arc::new(move |l| log.lock().unwrap().push(l.to_owned())), min_gap: w.gap,
         load: Arc::new(move |root, now| { if let Some(b) = &before { b() } loader::load_repo_after(root, now) }), validate: w.validate, sha: Some(A.into()), date: Some("2026-12-10T16:00:00Z".into()),
-        tarball_limits: TarballLimits::default(),
+        tarball_limits: TarballLimits::default(), reader: None,
     };
     let sync = ContentSync::new(env.app.clone(), env.db.clone(), opts);
     Setup { env, tmp, f, sync, lines }

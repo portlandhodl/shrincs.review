@@ -9,7 +9,7 @@
 //! (`Ctx::staged`), and the new rows and the new content come into force together (`App::publish`).
 use crate::{
     audit::{AuditInput, append_audit}, checker::{loader, model::{GovernanceRoster, RepoContent}, policy::Policy}, context::App, db::{Db, Shared}, http_client::{Base, Fault, Http, Stop, read_json, send, within},
-    issuefiler::ReadCredential, js, tasks::{ImportResult, forget_writer_answered_duplicates, import_repo_prepared, prepare_content_for_import}, util::{Error, Object},
+    issuefiler::ReadCredential, js, settle::{plan_settlement, post_settlement_part}, tasks::{IMPORT_STEPS, ImportResult, ImportStep, forget_answered_duplicates, forget_writer_answered_duplicates, import_rows, import_step, prepare_content_for_import}, util::{Error, Object},
 };
 use flate2::read::GzDecoder;
 use futures_util::{FutureExt, StreamExt, future::{BoxFuture, Shared as SharedFuture}};
@@ -425,6 +425,8 @@ pub struct ContentSyncOptions {
     pub date: Option<String>,
     /// Tarball entry-count and extracted-byte caps applied before unpacking.
     pub tarball_limits: TarballLimits,
+    /// A read-only connection of its own: ledger settlement is worked out on it, off the writer. None: on the writer.
+    pub reader: Option<Shared>,
 }
 
 type Run = SharedFuture<BoxFuture<'static, SyncOutcome>>;
@@ -440,6 +442,20 @@ struct State {
     /// Commit the API's content is at (release commit at boot, then each synced commit).
     sha: Option<String>,
     date: Option<String>,
+    /// An import step after the rows failed or was stopped: the next run does the steps again, also when main has not moved.
+    steps_pending: bool,
+}
+
+/// What the steps after an import's rows did, and how long each held the writer.
+#[derive(Default)]
+struct StepsDone {
+    synthesized: i64,
+    ledger_posted: i64,
+    held_ms: Vec<(&'static str, u64)>,
+    failed: Option<&'static str>,
+    /// How the settlement went: "planned" (worked out off the writer), "ledger-moved" (the plan was stale), "plan-failed" or
+    /// "no-reader" (settled on the writer).
+    ledger: &'static str,
 }
 
 pub struct ContentSync {
@@ -659,6 +675,14 @@ impl ContentSync {
             return Ok(Err(SyncError::new(format!("commit lookup returned {}, expected {s}", target.sha))));
         }
         if Some(&target.sha) == current.as_ref() {
+            if self.state.lock().steps_pending {
+                let this = self.clone();
+                let done = ok!(blocking(move || Ok(this.run_steps())).await);
+                self.log(&js::stringify(&json!({ "msg": "content-sync.steps_retried", "sha": target.sha, "failed": done.failed, "held_ms": held_json(&done.held_ms) })));
+                if let (None, Some(tell)) = (done.failed, self.imported.get()) {
+                    tell();
+                }
+            }
             return Ok(Ok(SyncOutcome::Unchanged { sha: current }));
         }
         // Ancestry decides, not dates: merge-queue commits carry the date their group was built, so a child can be dated before
@@ -683,12 +707,20 @@ impl ContentSync {
         at.stage = "publish";
         let this = self.clone();
         let commit = target.clone();
-        let Some((result, writer_ms)) = ok!(blocking(move || this.import_and_swap(verified, &commit)).await) else { return Err(Cancelled) };
-        if let Some(tell) = self.imported.get() {
+        let Some((mut result, publish_ms)) = ok!(blocking(move || this.import_and_swap(verified, &commit)).await) else { return Err(Cancelled) };
+        // The content and its task rows are in force. The rest of the import follows in holds of its own.
+        let this = self.clone();
+        let done = ok!(blocking(move || Ok(this.run_steps())).await);
+        (result.synthesized, result.ledger_posted) = (done.synthesized, done.ledger_posted);
+        if let (None, Some(tell)) = (done.failed, self.imported.get()) {
             tell();
         }
+        let writer_ms = done.held_ms.iter().map(|(_, ms)| *ms).chain([publish_ms]).max().unwrap_or(publish_ms);
+        let mut held = vec![("publish", publish_ms)];
+        held.extend(done.held_ms.iter().copied());
         let mut line = json!({
             "msg": "content-sync.imported", "sha": target.sha, "duration_ms": started.elapsed().as_millis() as u64, "writer_ms": writer_ms,
+            "writer_total_ms": held.iter().map(|(_, ms)| *ms).sum::<u64>(), "held_ms": held_json(&held), "steps_failed": done.failed, "settlement": done.ledger,
             "memory_mib": { "before": { "rss": before }, "loaded": { "rss": loaded }, "imported": { "rss": resident_mib() } },
         });
         let result = json!(result);
@@ -853,6 +885,87 @@ impl ContentSync {
     }
 
     /// Import first; swap `current` and state.json only after the import succeeded. None: the server stopped before it began.
+    /// The steps of the import after its rows (`IMPORT_STEPS`), each in a transaction and a writer hold of its own, on the content in
+    /// force. A step that fails stops the rest, and they are all done again by the next run, also on an unchanged poll.
+    fn run_steps(&self) -> StepsDone {
+        let mut done = StepsDone::default();
+        self.state.lock().steps_pending = true;
+        for step in IMPORT_STEPS {
+            if self.stop.stopped() {
+                done.failed = Some("stopped");
+                return done;
+            }
+            // Settlement is worked out on a snapshot before the writer is taken (#132717); only its posting holds the writer.
+            let plan = (step == ImportStep::Ledger).then_some(self.opts.reader.as_ref()).flatten().and_then(|reader| {
+                let ctx = self.app.ctx(Db::hold_reader(reader));
+                let repo = ctx.repo.clone()?;
+                let plan = plan_settlement(&ctx, &repo);
+                ctx.db.end_snapshot();
+                if let Err(e) = &plan {
+                    self.log(&js::stringify(&json!({ "msg": "content-sync.settlement_plan_failed", "error": js::slice(&internal(e.clone()).message, 0, 300) })));
+                }
+                plan.ok().map(|p| (repo, p))
+            });
+            if step == ImportStep::Ledger {
+                done.ledger = if plan.is_some() { "planned" } else if self.opts.reader.is_some() { "plan-failed" } else { "no-reader" };
+            }
+            // A plan is posted in parts, each in a hold of its own: a sync after an outage can post thousands of entries.
+            let mut longest = 0;
+            let mut out = None;
+            if let Some((repo, mut plan)) = plan {
+                loop {
+                    let (db, held) = (Db::hold(&self.writer), Instant::now());
+                    let ctx = self.app.ctx(db);
+                    let part = post_settlement_part(&ctx, &repo, &mut plan, SETTLEMENT_PART, "content-sync");
+                    drop(ctx);
+                    longest = longest.max(held.elapsed().as_millis() as u64);
+                    match part {
+                        Ok(Some(false)) if !self.stop.stopped() => continue,
+                        Ok(Some(_)) => out = Some(Ok(plan.posted() as i64)),
+                        // The ledger moved: settled on the writer below, from what is posted by then.
+                        Ok(None) => done.ledger = "ledger-moved",
+                        Err(e) => out = Some(Err(e)),
+                    }
+                    break;
+                }
+            }
+            let out = match out {
+                Some(out) => out,
+                None => {
+                    let (db, held) = (Db::hold(&self.writer), Instant::now());
+                    let ctx = self.app.ctx(db);
+                    let out = import_step(&ctx, step, "content-sync", "system:content-sync", true);
+                    if out.is_err() {
+                        // As after a failed publication: what the rolled-back step had cached is forgotten.
+                        forget_answered_duplicates(&ctx);
+                    }
+                    drop(ctx);
+                    longest = longest.max(held.elapsed().as_millis() as u64);
+                    out
+                }
+            };
+            let ms = longest;
+            done.held_ms.push((step.name(), ms));
+            self.app.note_writer_hold("content-sync", ms);
+            if ms >= 5_000 {
+                self.log(&js::stringify(&json!({ "msg": "writer.slow_hold", "job": format!("content-sync:{}", step.name()), "held_ms": ms })));
+            }
+            match out {
+                Ok(n) if step == ImportStep::Synthesize => done.synthesized = n,
+                Ok(n) if step == ImportStep::Ledger => done.ledger_posted = n,
+                Ok(_) => {}
+                Err(e) => {
+                    let shown = json!({ "msg": "content-sync.step_failed", "step": step.name(), "error": js::slice(&internal(e).message, 0, 300) });
+                    self.log(&format!("ALERT content-sync-failed {}", js::stringify(&shown)));
+                    done.failed = Some(step.name());
+                    return done;
+                }
+            }
+        }
+        self.state.lock().steps_pending = false;
+        done
+    }
+
     /// With the result, the milliseconds for which it held the writer: every other write waited that long.
     fn import_and_swap(&self, v: Verified, target: &CommitInfo) -> Result<Option<(ImportResult, u64)>, SyncError> {
         if self.stop.stopped() {
@@ -896,8 +1009,10 @@ impl ContentSync {
         // All nested imports use savepoints; a failed publication also rolls back the ledger and queue.
         let result = self.app.publish(&ctx.db, || {
             let ctx = &ctx.replace_content(|c| (c.policy, c.repo_root) = (Arc::new(v.policy), v.dir.to_string_lossy().into()));
-            let imported = import_repo_prepared(ctx, "content-sync", "system:content-sync", Some(Arc::new(v.repo)), Some(Arc::new(v.governance)), true)?;
+            let imported = import_rows(ctx, "content-sync", "system:content-sync", Arc::new(v.repo), Some(Arc::new(v.governance)))?;
             let mut data = json!(imported);
+            // Synthesis and settlement follow publication, each in a writer hold of its own: their counts are in the log line.
+            data["steps_after_publish"] = true.into();
             data["date"] = target.date.as_str().into();
             let entry = append_audit(ctx, AuditInput {
                 at: ctx.now_iso(), actor: "system:content-sync".into(), op: "content.sync", object: target.sha.clone(), prior_state: self.current_sha(), new_state: Some("imported".into()),
@@ -976,6 +1091,13 @@ struct Cancelled;
 struct Progress {
     stage: &'static str,
     candidate: Option<String>,
+}
+
+/// Ledger entries posted in one writer hold when a settlement plan is posted: about half a second's worth.
+const SETTLEMENT_PART: usize = 250;
+
+fn held_json(held: &[(&str, u64)]) -> Value {
+    Value::Object(held.iter().map(|(step, ms)| ((*step).to_owned(), (*ms).into())).collect())
 }
 
 fn internal(e: Error) -> SyncError {

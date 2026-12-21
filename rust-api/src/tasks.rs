@@ -1167,7 +1167,7 @@ pub fn escalation_closed(ctx: &Ctx, repo: Option<&RepoContent>, finding: &str, r
     if (fulfilled.len() as f64) < slots {
         return Ok(false);
     }
-    let bundle = repo.and_then(|r| r.findings.iter().find(|b| b.finding.id() == finding));
+    let bundle = repo.and_then(|r| crate::leases::finding_bundle(r, finding));
     let on_main: HashSet<&str> = bundle.iter().flat_map(|b| &b.reviews).filter(|r| js::integer(r.get("review_round")).unwrap_or(1) == round).filter_map(|r| r.str("lease")).collect();
     Ok(fulfilled.iter().filter(|l| on_main.contains(l.as_str())).count() as f64 >= slots)
 }
@@ -1912,7 +1912,12 @@ pub fn import_repo_prepared(
     let repo = &repo;
     let by = Change { actor, request_id };
     // One count of the room in the active task window for the whole import (ADR 0041).
-    let mut res = with_placement(ctx, || ctx.db.tx(|| import_tasks(ctx, repo, &by, settle)))?;
+    let mut res = with_placement(ctx, || ctx.db.tx(|| {
+        let mut res = import_task_rows(ctx, repo, &by)?;
+        res.synthesized = synthesize(ctx, repo, &by)?;
+        reconcile_imported_tasks(ctx, repo, &by, settle)?;
+        Ok(res)
+    }))?;
     ctx.db.yield_lock();
     if ctx.flags.auto_review.is_some() {
         ctx.db.tx(|| enqueue_from_import(ctx, repo, request_id))?;
@@ -1926,7 +1931,76 @@ pub fn import_repo_prepared(
     Ok(res)
 }
 
-fn import_tasks(ctx: &Ctx, repo: &RepoContent, by: &Change, settle: bool) -> Res<ImportResult> {
+/// The first part of `import_repo`: the repo task rows, in one transaction. Content sync publishes these with the content, then
+/// runs `import_step` for each of `IMPORT_STEPS`, each in a transaction and a writer hold of its own, so the writes of requests
+/// go on between them (#132717: one hold of 15-38 s refused sign-ins and lease claims with `writes-overloaded`).
+pub fn import_rows(ctx: &Ctx, request_id: &str, actor: &str, repo: Arc<RepoContent>, governance: Option<Arc<GovernanceRoster>>) -> Res<ImportResult> {
+    let governance = match governance { Some(g) => g, None => ctx.app.loader.governance(&ctx.repo_root)? };
+    let ctx = &ctx.replace_content(|c| (c.governance, c.repo) = (governance, Some(repo.clone())));
+    let by = Change { actor, request_id };
+    with_placement(ctx, || ctx.db.tx(|| import_task_rows(ctx, &repo, &by)))
+}
+
+/// What `import_repo` does after the task rows, in its order. Each is a reconciliation with the content in force: running one
+/// again, or after requests have written in between, settles what is left and repeats nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportStep {
+    /// Review, escalation and follow-up tasks.
+    Synthesize,
+    /// The graveyard mission's enrolment and in-place takeovers.
+    Graveyard,
+    /// With `settle`: the misalignment deliverables.
+    Misalignment,
+    /// With `settle`: the answered tasks.
+    Answered,
+    /// With `settle`: the imported digests.
+    Digests,
+    AutoReview,
+    Ledger,
+    Tiers,
+}
+pub const IMPORT_STEPS: [ImportStep; 8] = [
+    ImportStep::Synthesize, ImportStep::Graveyard, ImportStep::Misalignment, ImportStep::Answered, ImportStep::Digests, ImportStep::AutoReview, ImportStep::Ledger,
+    ImportStep::Tiers,
+];
+impl ImportStep {
+    pub fn name(self) -> &'static str {
+        match self {
+            ImportStep::Synthesize => "synthesize",
+            ImportStep::Graveyard => "graveyard",
+            ImportStep::Misalignment => "misalignment",
+            ImportStep::Answered => "answered",
+            ImportStep::Digests => "digests",
+            ImportStep::AutoReview => "auto-review",
+            ImportStep::Ledger => "ledger",
+            ImportStep::Tiers => "tiers",
+        }
+    }
+}
+
+/// One step after `import_rows`, on the content in force (`ctx.repo`), in a transaction of its own. Returns the tasks synthesized
+/// (`Synthesize`) or the ledger entries posted (`Ledger`), else 0.
+pub fn import_step(ctx: &Ctx, step: ImportStep, request_id: &str, actor: &str, settle: bool) -> Res<i64> {
+    let Some(repo) = ctx.repo.clone() else { return Err(Error::Internal("import step without content".into())) };
+    let (repo, by) = (&repo, Change { actor, request_id });
+    match step {
+        ImportStep::Synthesize => with_placement(ctx, || ctx.db.tx(|| synthesize(ctx, repo, &by))),
+        ImportStep::Graveyard => with_placement(ctx, || ctx.db.tx(|| reconcile_graveyard(ctx, repo, &by))).map(|()| 0),
+        ImportStep::Misalignment if settle => {
+            with_placement(ctx, || ctx.db.tx(|| settle_misalignment_repo_deliverables(ctx, repo, by.request_id, by.actor))).map(|_| 0)
+        }
+        ImportStep::Answered if settle => with_placement(ctx, || ctx.db.tx(|| settle_answered_tasks(ctx, &by))).map(|()| 0),
+        ImportStep::Digests if settle => ctx.db.tx(|| record_imported_digests(ctx, repo, &by)).map(|()| 0),
+        ImportStep::Misalignment | ImportStep::Answered | ImportStep::Digests => Ok(0),
+        ImportStep::AutoReview if ctx.flags.auto_review.is_some() => ctx.db.tx(|| enqueue_from_import(ctx, repo, request_id)).map(|_| 0),
+        ImportStep::AutoReview => Ok(0),
+        ImportStep::Ledger if settle => settle_ledger(ctx, repo, request_id),
+        ImportStep::Ledger => Ok(0),
+        ImportStep::Tiers => ctx.db.tx(|| refresh_all_tiers(ctx, request_id)).map(|_| 0),
+    }
+}
+
+fn import_task_rows(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<ImportResult> {
     let mut res = ImportResult::default();
     let now = ctx.now_iso();
     seed_counters(ctx, repo)?;
@@ -2076,15 +2150,26 @@ fn import_tasks(ctx: &Ctx, repo: &RepoContent, by: &Change, settle: bool) -> Res
             at: now.clone(), actor: by.actor.into(), op: "task.synthesize", object: UNSOLICITED.into(), new_state: Some("open".into()), request_id: by.request_id.into(), ..Default::default()
         })?;
     }
-    res.synthesized = synthesize(ctx, repo, by)?;
-    enroll_graveyard_mission(ctx, Some(repo))?;
-    repair_in_place_takeovers(ctx, &now, by)?;
-    if settle {
-        settle_misalignment_repo_deliverables(ctx, repo, by.request_id, by.actor)?;
-        settle_answered_tasks(ctx, by)?;
-        record_imported_digests(ctx, repo, by)?;
-    }
     Ok(res)
+}
+
+fn reconcile_imported_tasks(ctx: &Ctx, repo: &RepoContent, by: &Change, settle: bool) -> Res {
+    reconcile_graveyard(ctx, repo, by)?;
+    if settle {
+        settle_imported(ctx, repo, by)?;
+    }
+    Ok(())
+}
+
+fn reconcile_graveyard(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res {
+    enroll_graveyard_mission(ctx, Some(repo))?;
+    repair_in_place_takeovers(ctx, &ctx.now_iso(), by)
+}
+
+fn settle_imported(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res {
+    settle_misalignment_repo_deliverables(ctx, repo, by.request_id, by.actor)?;
+    settle_answered_tasks(ctx, by)?;
+    record_imported_digests(ctx, repo, by)
 }
 
 // ---- which findings are reviewed last -----------------------------------------------------------------------------

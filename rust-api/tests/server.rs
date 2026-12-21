@@ -1543,8 +1543,9 @@ fn as_if_killed(from: &Temp) -> Temp {
     to
 }
 
-/// An import is one transaction. Until its COMMIT everybody reads the rows and the content of before, every write waits for it, also
-/// that of an operator's command in another process, and a process that ends leaves nothing of it.
+/// An import's task rows and its content are one transaction. Until its COMMIT everybody reads the rows and the content of before,
+/// every write waits for it, also that of an operator's command in another process, and a process that ends leaves nothing of it.
+/// Synthesis and settlement follow it, each in a transaction of its own (#132717), so a payment shows up shortly after the import.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_import_is_one_transaction() {
     const OLD: &str = "Curate concept nodes for one-time signatures";
@@ -1612,8 +1613,9 @@ async fn an_import_is_one_transaction() {
     // Both came after the whole import, and lost nothing: the pause counted its entry.
     assert_eq!(api.rows("SELECT (SELECT COUNT(*) FROM notes) AS notes, (SELECT at FROM advisory WHERE kind = 'pause') AS imports"), [json!({ "notes": 1, "imports": "1" })]);
     assert_eq!(api.rows("SELECT state FROM leases"), [json!({ "state": "active" })]);
+    // The settlement follows the import in a writer hold of its own.
+    wait(|| api.rows(posted)[0]["n"].as_i64().unwrap() > 0).await;
     let paid = api.rows(posted);
-    assert!(paid[0]["n"].as_i64().unwrap() > 0);
     assert_eq!(api.alerts(), [""; 0]);
     Arc::into_inner(api).unwrap().stop().await;
 
@@ -1632,6 +1634,7 @@ async fn an_import_is_one_transaction() {
     let mut api = s.go().await;
     wait(|| !api.rows("SELECT 1 FROM audit WHERE op = 'content.sync' AND new_state = 'imported'").is_empty()).await;
     assert_eq!(api.rows("SELECT title FROM tasks WHERE id = 'TASK-000950'"), [json!({ "title": "One more" })]);
+    wait(|| api.rows(posted) == paid).await;
     assert_eq!((api.rows(posted), api.rows("SELECT state FROM leases")), (paid, vec![json!({ "state": "active" })]));
     api.stop().await;
 }

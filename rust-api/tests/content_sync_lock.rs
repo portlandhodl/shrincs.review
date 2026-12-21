@@ -598,5 +598,10 @@ fn prepared_governance_import_matches_and_swapped_repo_drops_with_zero_cache_pin
             Ok(((), ctx.content(), entry.seq))
         }).unwrap();
     }
+    // The replaced content is dropped on a thread of its own, off the writer (`drop_later`): wait for it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while weak_v1.strong_count() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert_eq!(weak_v1.strong_count(), 0, "old RepoContent must not be pinned by any process cache after publish");
 }

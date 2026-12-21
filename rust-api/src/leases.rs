@@ -559,6 +559,11 @@ impl FindingAt {
     }
 }
 
+/// The first finding bundle with an ID, as `repo.findings.iter().find(..)` gives it, from an index built once per checkout.
+pub(crate) fn finding_bundle<'a>(repo: &'a RepoContent, id: &str) -> Option<&'a crate::checker::model::FindingBundle> {
+    repo.memo.get(|| FindingAt::of(repo)).0.get(id).and_then(|&i| repo.findings.get(i))
+}
+
 /// Primary reviewer IDs per non-finding subject in `repo.reviews`, built once per content checkout so
 /// SEC-29 linked-peer review checks stay O(1) per candidate task instead of scanning `repo.reviews` linearly.
 struct ReviewsBySubject(HashMap<String, Vec<i64>>);

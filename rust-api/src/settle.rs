@@ -1034,7 +1034,15 @@ fn settlement_rest_key(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Digest32> {
 }
 
 fn settlement_key(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Option<SettlementCacheKey>> {
-    if ctx.db.suppressed.get() || ctx.db.is_reader() || !ctx.repo.as_ref().is_some_and(|r| Arc::ptr_eq(r, repo)) {
+    if ctx.db.is_reader() {
+        return Ok(None);
+    }
+    settlement_key_of(ctx, repo)
+}
+
+/// `settlement_key` also on a reader, for a settlement worked out there (`plan_settlement`).
+fn settlement_key_of(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Option<SettlementCacheKey>> {
+    if ctx.db.suppressed.get() || !ctx.repo.as_ref().is_some_and(|r| Arc::ptr_eq(r, repo)) {
         return Ok(None);
     }
     let Some(prepared) = repo.memo.peek::<SettlementRepoKey>() else { return Ok(None) };
@@ -1058,73 +1066,10 @@ pub fn settle_ledger(ctx: &Ctx, repo: &Arc<RepoContent>, request_id: &str) -> Re
     }
     let mut store_key: Option<SettlementCacheKey> = None;
     let posted = ctx.db.tx(|| {
-        let (mut desired, outcomes) = desired_for(ctx, repo, points_policy(ctx))?;
-        let rows = ctx.db.all::<LedgerRow>(settled_ledger_sql(), [])?;
-        let by_seq: HashMap<i64, &LedgerRow> = rows.iter().map(|r| (r.seq, r)).collect();
-        let mut posted = posted_drafts(&rows, &by_seq);
-        posted.retain(is_settled);
-        let pending: HashSet<String> = ctx.db.all::<String>("SELECT DISTINCT object FROM auto_review_jobs WHERE state IN ('queued', 'dispatched')", [])?.into_iter().collect();
-        desired.retain(|d| !pending.contains(&d.subject));
-        posted.retain(|d| !pending.contains(&d.subject));
-        // Both are made on first use: most settlements post nothing.
-        let standing = OnceCell::new();
-        let stands = |d: &LedgerDraft| {
-            if standing.get().is_none() {
-                let _ = standing.set(standing_keys(ctx, repo)?);
-            }
-            Ok(standing.get().unwrap().contains(&ledger_key(d)))
-        };
-        let version = points_policy(ctx).get("version").and_then(Value::as_str).unwrap_or("");
-        let delta = reconcile_ledger(&posted, &desired, version, Some(&stands))?;
-        if delta.is_empty() {
+        let n = settlement_pass(ctx, repo, &mut |entry, reverses| post_ledger(ctx, entry, "system:settle", request_id, reverses).map(drop))?;
+        if n == 0 {
             store_key = cache_key;
             return Ok(0);
-        }
-        let agents = OnceCell::new();
-        let causes = OnceCell::new();
-        let outcome_index: OnceCell<HashMap<&str, &FindingOutcome>> = OnceCell::new();
-        let mut unreversed = ReversalIndex::build(&rows);
-        let credits = original_credits(&delta, &rows);
-        for d in &delta {
-            let take_back = is_reversal_event(&d.event);
-            // A take-back must point at the row it reverses, so the next settlement counts it (and never reverses twice).
-            let reverses = if take_back { unreversed.take(d) } else { None };
-            // A take-back carries the agent of the row it takes back; a row from before agents were recorded has none, so
-            // the record on main is asked instead, under the event that was reversed. A reversed web-digest-accepted row
-            // with no agent stays null: a changed refresh must not debit the refresher's agent. A new credit after earlier
-            // rows for the same key reuses the first row's agent, including a null one, so a refresh cannot relabel the
-            // author's work (issue 47281).
-            let reversed = reverses.and_then(|seq| by_seq.get(&seq));
-            let event = match reversed {
-                Some(r) => &r.event,
-                None if take_back => reversed_event(d).unwrap_or(&d.event),
-                None => &d.event,
-            };
-            let reversed_agent = reversed.and_then(|r| Some(parse_json(r.agent.as_deref())).filter(Value::is_object));
-            let agent = if take_back {
-                match reversed_agent {
-                    Some(agent) => agent,
-                    None if reversed.is_some_and(|r| r.event == "web-digest-accepted") => Value::Null,
-                    None => agents.get_or_init(|| AgentLookup::build(repo)).find(d.person, event, &d.subject).unwrap_or_default(),
-                }
-            } else {
-                match credits.get(&(d.person, d.event.as_str(), d.subject.as_str())).copied().flatten() {
-                    Some(row) => Some(parse_json(row.agent.as_deref())).filter(Value::is_object).unwrap_or_default(),
-                    None => agents.get_or_init(|| AgentLookup::build(repo)).find(d.person, event, &d.subject).unwrap_or_default(),
-                }
-            };
-            let reversal_reason = if d.event == REVERSAL_EVENT {
-                let by_id = outcome_index.get_or_init(|| outcomes.iter().map(|o| (o.id.as_str(), o)).collect());
-                let outcome = by_id.get(d.subject.as_str()).copied();
-                let helper = causes.get_or_init(|| ReversalCauseHelper::new(ctx, repo));
-                Some(helper.reason(event, &d.subject, d.person, outcome)?)
-            } else {
-                None
-            };
-            let entry = LedgerInput {
-                person: d.person, centipoints: d.centipoints, event: d.event.clone(), subject: d.subject.clone(), agent, reversal_reason,
-            };
-            post_ledger(ctx, &entry, "system:settle", request_id, reverses)?;
         }
         if let Some(key) = cache_key {
             // Posting only changes the ledger (and maybe a person's tier); cache only if the rest of the settlement
@@ -1134,7 +1079,7 @@ pub fn settle_ledger(ctx: &Ctx, repo: &Arc<RepoContent>, request_id: &str) -> Re
                 store_key = Some(SettlementCacheKey { ledger: settlement_ledger_digest(ctx)?, ..key });
             }
         }
-        Ok(delta.len() as i64)
+        Ok(n as i64)
     })?;
     if let Some(key) = store_key {
         let cache = ctx.app.state.get(SettlementCache::default);
@@ -1145,6 +1090,154 @@ pub fn settle_ledger(ctx: &Ctx, repo: &Arc<RepoContent>, request_id: &str) -> Re
         });
     }
     Ok(posted)
+}
+
+/// A settlement worked out on a reader, to be posted on the writer: the entries `settle_ledger` would post, and the state of the
+/// ledger rows it compared them with. Content sync makes it off the writer (#132717), so that only the posting holds it.
+pub struct SettlementPlan {
+    entries: Vec<(LedgerInput, Option<i64>)>,
+    /// The settled ledger rows as the plan expects to find them: as they were at its snapshot, then after each part it posted.
+    ledger: Digest32,
+    key: Option<SettlementCacheKey>,
+    /// Entries before this one are posted.
+    next: usize,
+}
+
+impl SettlementPlan {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    /// Entries posted so far.
+    pub fn posted(&self) -> usize {
+        self.next
+    }
+}
+
+/// `settle_ledger` without posting, on a reader's snapshot (`ctx.db.is_reader()`), for `post_settlement_part`.
+pub fn plan_settlement(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<SettlementPlan> {
+    let key = settlement_key_of(ctx, repo)?;
+    let ledger = match key { Some(k) => k.ledger, None => settlement_ledger_digest(ctx)? };
+    let mut entries = vec![];
+    settlement_pass(ctx, repo, &mut |entry, reverses| {
+        entries.push((entry.clone(), reverses));
+        Ok(())
+    })?;
+    Ok(SettlementPlan { entries, ledger, key, next: 0 })
+}
+
+/// Posts the next `max` entries of a plan of `plan_settlement` on the writer, in one transaction, if the ledger rows that
+/// settlement compares with are those the plan expects: as at its snapshot, changed only by its own parts since. Then the entries
+/// are what `settle_ledger` would have posted at the time of the snapshot, and posting them now is the same as settling then.
+/// `Some(true)` once the whole plan is posted; `None` when somebody else changed those rows: settle with `settle_ledger` instead,
+/// which reconciles from what is posted, so a part posted already is not posted twice.
+pub fn post_settlement_part(ctx: &Ctx, repo: &Arc<RepoContent>, plan: &mut SettlementPlan, max: usize, request_id: &str) -> Res<Option<bool>> {
+    if settlement_ledger_digest(ctx)? != plan.ledger || !ctx.repo.as_ref().is_some_and(|r| Arc::ptr_eq(r, repo)) {
+        return Ok(None);
+    }
+    let end = plan.entries.len().min(plan.next + max.max(1));
+    let done = end == plan.entries.len();
+    let mut store_key = None;
+    let ledger = ctx.db.tx(|| {
+        for (entry, reverses) in &plan.entries[plan.next..end] {
+            post_ledger(ctx, entry, "system:settle", request_id, *reverses)?;
+        }
+        let ledger = settlement_ledger_digest(ctx)?;
+        // The plan settled the inputs of its snapshot: its key, with the ledger as it is after posting.
+        if done && let Some(key) = plan.key {
+            store_key = Some(SettlementCacheKey { ledger, ..key });
+        }
+        Ok(ledger)
+    })?;
+    (plan.next, plan.ledger) = (end, ledger);
+    if let Some(key) = store_key {
+        let cache = ctx.app.state.get(SettlementCache::default);
+        ctx.db.after_commit(move || {
+            *cache.0.lock() = Some(key);
+        });
+    }
+    Ok(Some(done))
+}
+
+/// The whole of a plan in one transaction: `post_settlement_part` without a bound. Returns the entries posted, or `None` as it.
+pub fn post_settlement(ctx: &Ctx, repo: &Arc<RepoContent>, plan: &mut SettlementPlan, request_id: &str) -> Res<Option<i64>> {
+    let n = plan.entries.len() - plan.next;
+    Ok(post_settlement_part(ctx, repo, plan, usize::MAX - plan.next, request_id)?.map(|_| n as i64))
+}
+
+/// One settlement: the difference between the desired and the posted ledger, handed to `emit` entry by entry in the order they
+/// are posted. Returns the number of entries.
+fn settlement_pass(ctx: &Ctx, repo: &Arc<RepoContent>, emit: &mut dyn FnMut(&LedgerInput, Option<i64>) -> Res) -> Res<usize> {
+    let (mut desired, outcomes) = desired_for(ctx, repo, points_policy(ctx))?;
+    let rows = ctx.db.all::<LedgerRow>(settled_ledger_sql(), [])?;
+    let by_seq: HashMap<i64, &LedgerRow> = rows.iter().map(|r| (r.seq, r)).collect();
+    let mut posted = posted_drafts(&rows, &by_seq);
+    posted.retain(is_settled);
+    let pending: HashSet<String> = ctx.db.all::<String>("SELECT DISTINCT object FROM auto_review_jobs WHERE state IN ('queued', 'dispatched')", [])?.into_iter().collect();
+    desired.retain(|d| !pending.contains(&d.subject));
+    posted.retain(|d| !pending.contains(&d.subject));
+    // Both are made on first use: most settlements post nothing.
+    let standing = OnceCell::new();
+    let stands = |d: &LedgerDraft| {
+        if standing.get().is_none() {
+            let _ = standing.set(standing_keys(ctx, repo)?);
+        }
+        Ok(standing.get().unwrap().contains(&ledger_key(d)))
+    };
+    let version = points_policy(ctx).get("version").and_then(Value::as_str).unwrap_or("");
+    let delta = reconcile_ledger(&posted, &desired, version, Some(&stands))?;
+    if delta.is_empty() {
+        return Ok(0);
+    }
+    let agents = OnceCell::new();
+    let causes = OnceCell::new();
+    let outcome_index: OnceCell<HashMap<&str, &FindingOutcome>> = OnceCell::new();
+    let mut unreversed = ReversalIndex::build(&rows);
+    let credits = original_credits(&delta, &rows);
+    for d in &delta {
+        let take_back = is_reversal_event(&d.event);
+        // A take-back must point at the row it reverses, so the next settlement counts it (and never reverses twice).
+        let reverses = if take_back { unreversed.take(d) } else { None };
+        // A take-back carries the agent of the row it takes back; a row from before agents were recorded has none, so
+        // the record on main is asked instead, under the event that was reversed. A reversed web-digest-accepted row
+        // with no agent stays null: a changed refresh must not debit the refresher's agent. A new credit after earlier
+        // rows for the same key reuses the first row's agent, including a null one, so a refresh cannot relabel the
+        // author's work (issue 47281).
+        let reversed = reverses.and_then(|seq| by_seq.get(&seq));
+        let event = match reversed {
+            Some(r) => &r.event,
+            None if take_back => reversed_event(d).unwrap_or(&d.event),
+            None => &d.event,
+        };
+        let reversed_agent = reversed.and_then(|r| Some(parse_json(r.agent.as_deref())).filter(Value::is_object));
+        let agent = if take_back {
+            match reversed_agent {
+                Some(agent) => agent,
+                None if reversed.is_some_and(|r| r.event == "web-digest-accepted") => Value::Null,
+                None => agents.get_or_init(|| AgentLookup::build(repo)).find(d.person, event, &d.subject).unwrap_or_default(),
+            }
+        } else {
+            match credits.get(&(d.person, d.event.as_str(), d.subject.as_str())).copied().flatten() {
+                Some(row) => Some(parse_json(row.agent.as_deref())).filter(Value::is_object).unwrap_or_default(),
+                None => agents.get_or_init(|| AgentLookup::build(repo)).find(d.person, event, &d.subject).unwrap_or_default(),
+            }
+        };
+        let reversal_reason = if d.event == REVERSAL_EVENT {
+            let by_id = outcome_index.get_or_init(|| outcomes.iter().map(|o| (o.id.as_str(), o)).collect());
+            let outcome = by_id.get(d.subject.as_str()).copied();
+            let helper = causes.get_or_init(|| ReversalCauseHelper::new(ctx, repo));
+            Some(helper.reason(event, &d.subject, d.person, outcome)?)
+        } else {
+            None
+        };
+        let entry = LedgerInput {
+            person: d.person, centipoints: d.centipoints, event: d.event.clone(), subject: d.subject.clone(), agent, reversal_reason,
+        };
+        emit(&entry, reverses)?;
+    }
+    Ok(delta.len())
 }
 
 /// ADR 0033: when a finding written under a follow-up's auto task (synthetic lead-research, subject `LEAD-auto-…`) is

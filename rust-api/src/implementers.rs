@@ -470,7 +470,7 @@ pub fn request_second_look(ctx: &Ctx, person: i64, body: &Object, request_id: &s
 /// Open a synthetic `<FND>#second-look` review round, or find the open one, after feedback of someone with final say on a clean
 /// mirror fork (also when that maintainer is not in `governance/implementers.yaml`). The task; None without the finding.
 pub fn trigger_second_look_from_mirror(ctx: &Ctx, finding: &str, actor: &str, request_id: &str) -> Res<Option<String>> {
-    let Some(b) = ctx.repo.as_ref().and_then(|r| r.findings.iter().find(|b| b.finding.id() == finding)) else { return Ok(None) };
+    let Some(b) = ctx.repo.as_ref().and_then(|r| crate::leases::finding_bundle(r, finding)) else { return Ok(None) };
     if let Some(open) = open_round(ctx, finding)? {
         return Ok(Some(open.id));
     }
