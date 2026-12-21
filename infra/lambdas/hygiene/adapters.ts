@@ -331,6 +331,67 @@ function writeSingleHeadFile(targetDir: string, single: string, bytes: Buffer): 
   });
 }
 
+/** At most this many changed paths of a head are read through one GraphQL query instead of the REST or tarball path. */
+export const GRAPHQL_HEAD_FILES_MAX = 20;
+
+interface GqlHeadFileEntry {
+  readonly mode?: number;
+  readonly object?: {
+    readonly byteSize?: number;
+    readonly isBinary?: boolean | null;
+    readonly isTruncated?: boolean;
+    readonly text?: string | null;
+  } | null;
+}
+
+/**
+ * Contents and modes of `paths` at commit `sha` in one GraphQL query (`Commit.file`), with no tree listing and no
+ * tarball. A record directory holds tens of thousands of entries, so the REST mode lookup lists megabytes per file,
+ * and a multi-file PR downloaded and decompressed the whole repository.
+ *
+ * Returns undefined, so the caller takes its REST or tarball path, unless every file is shown to be exact: present,
+ * a regular `100644`/`100755` blob, not binary or truncated, and text whose UTF-8 encoding is exactly `byteSize` bytes
+ * with no U+FFFD (what GitHub substitutes for invalid UTF-8). Rate-limit and call-budget errors propagate, as on the
+ * REST path; any other failure falls back.
+ */
+export function graphqlHeadFiles(
+  gh: Pick<GitHubClient, "graphqlEffect" | "repo">,
+  sha: string,
+  paths: readonly string[],
+): Effect.Effect<Map<string, { bytes: Buffer; executable: boolean }> | undefined, unknown> {
+  const [owner, name] = gh.repo.split("/");
+  if (!owner || !name || paths.length === 0 || paths.length > GRAPHQL_HEAD_FILES_MAX) return Effect.succeed(undefined);
+  const vars = paths.map((_, i) => `$p${i}: String!`).join(", ");
+  const fields = paths
+    .map((_, i) => `f${i}: file(path: $p${i}) { mode object { ... on Blob { byteSize isBinary isTruncated text } } }`)
+    .join(" ");
+  const query = `query($owner: String!, $name: String!, $oid: GitObjectID!, ${vars}) { repository(owner: $owner, name: $name) { object(oid: $oid) { ... on Commit { ${fields} } } } }`;
+  const variables: Record<string, unknown> = { owner, name, oid: sha };
+  paths.forEach((p, i) => { variables[`p${i}`] = p; });
+  return gh.graphqlEffect<{ repository?: { object?: Record<string, GqlHeadFileEntry | null> | null } | null }>(query, variables).pipe(
+    Effect.map((data) => {
+      const commit = data?.repository?.object;
+      if (!commit) return undefined;
+      const out = new Map<string, { bytes: Buffer; executable: boolean }>();
+      for (let i = 0; i < paths.length; i++) {
+        const entry = commit[`f${i}`];
+        const blob = entry?.object;
+        if (!entry || !blob || (entry.mode !== 0o100644 && entry.mode !== 0o100755)) return undefined;
+        if (blob.isBinary !== false || blob.isTruncated !== false || typeof blob.text !== "string") return undefined;
+        if (typeof blob.byteSize !== "number" || blob.text.includes("\uFFFD")) return undefined;
+        const bytes = Buffer.from(blob.text, "utf8");
+        if (bytes.length !== blob.byteSize) return undefined;
+        out.set(paths[i]!, { bytes, executable: entry.mode === 0o100755 });
+      }
+      return out;
+    }),
+    Effect.catchIf(
+      (e) => !(e instanceof RateLimitedError || e instanceof BudgetExhaustedError),
+      () => Effect.succeed(undefined),
+    ),
+  );
+}
+
 export class HeadTrees {
   private readonly roots = new Map<string, Promise<string>>();
   private readonly heads = new Map<string, { paths: ReadonlySet<string>; root: Promise<string> }>();
@@ -361,6 +422,26 @@ export class HeadTrees {
             this.specials.set(sha, new Set());
             this.executables.set(sha, cached.executable ? new Set([single]) : new Set());
             t?.count("head_file_cached");
+            return targetDir;
+          }
+        }
+        const apiPaths = paths && paths.size > 0 && paths.size <= GRAPHQL_HEAD_FILES_MAX && /^[a-f0-9]{40}$/.test(sha)
+            && [...paths].every((p) => p.length <= 512 && safeRelative(`repo/${p}`) === p)
+          ? [...paths]
+          : undefined;
+        if (apiPaths && typeof this.gh.graphqlEffect === "function") {
+          const lookup = graphqlHeadFiles(this.gh, sha, apiPaths);
+          const got = yield* (t ? t.timeEffect("head_files_graphql", lookup) : lookup);
+          if (got) {
+            const executable = new Set<string>();
+            for (const [path, f] of got) {
+              yield* writeSingleHeadFile(targetDir, path, f.bytes);
+              if (f.executable) executable.add(path);
+              if (path === single) this.headFiles?.rememberBytes(sha, path, f.bytes, f.executable);
+            }
+            this.specials.set(sha, new Set());
+            this.executables.set(sha, executable);
+            t?.count("head_files_graphql");
             return targetDir;
           }
         }
