@@ -47,6 +47,12 @@ import { ensureDeps, manifestPaths, materializeIncremental, sweepOrphanedTrees }
 const RepoSlug = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/));
 const PositiveIntFromString = Schema.FiniteFromString.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(1));
 
+/**
+ * Maximum parallel `train.verdict` Lambda invocations per batch. Bounded to 4 (× 3 inner PR concurrency = 12 PRs
+ * in flight) so 300-PR batches do not trigger GitHub secondary rate limits on the single `train` App installation.
+ */
+export const VERDICT_CONCURRENCY = 4;
+
 export const hostConfig = Config.all({
   mode: Config.schema(Mode, "TRAIN_MODE"),
   contentRepo: Config.schema(RepoSlug, "CONTENT_REPO"),
@@ -72,6 +78,8 @@ export const hostConfig = Config.all({
     Config.withDefault(false),
   ),
   queueStarveMinutes: Config.schema(PositiveIntFromString, "QUEUE_STARVE_MINUTES").pipe(Config.withDefault(20)),
+  /** Parallel `train.verdict` invocations; the default is `VERDICT_CONCURRENCY`. Keep at or under the broker's reservation. */
+  verdictConcurrency: Config.schema(PositiveIntFromString, "VERDICT_CONCURRENCY").pipe(Config.withDefault(VERDICT_CONCURRENCY)),
   ignoreHoldInDryRun: Config.String("IGNORE_HOLD_IN_DRY_RUN").pipe(
     Config.map((v) => v.trim().toLowerCase() === "true" || v === "1"),
     Config.withDefault(false),
@@ -172,11 +180,6 @@ const HygieneVerdictResponse = Schema.Struct({
 });
 const decodeHygieneVerdictResponse = Schema.decodeUnknownEffect(HygieneVerdictResponse);
 
-/**
- * Maximum parallel `train.verdict` Lambda invocations per batch. Bounded to 4 (× 3 inner PR concurrency = 12 PRs
- * in flight) so 300-PR batches do not trigger GitHub secondary rate limits on the single `train` App installation.
- */
-export const VERDICT_CONCURRENCY = 4;
 
 /** Bounded backoff for transient `TrainAws.FunctionError` responses (e.g. cold-start broker concurrency burst). */
 const VERDICT_FUNCTION_ERROR_RETRY = Schedule.exponential(Duration.millis(500)).pipe(
@@ -960,7 +963,7 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
       proxy: Option.getOrUndefined(cfg.httpsProxy),
     }).pipe(Layer.provide(tokenLayer));
     const dynamoLayer = TrainDynamoState.layer(cfg.stateTable).pipe(Layer.provide(awsLayer));
-    const verdictLayer = hygieneVerdictLayer(cfg.hygieneFunctionName, cfg.contentRepo).pipe(Layer.provide(awsLayer));
+    const verdictLayer = hygieneVerdictLayer(cfg.hygieneFunctionName, cfg.contentRepo, cfg.verdictConcurrency).pipe(Layer.provide(awsLayer));
 
     const sinkLayer = Layer.effect(
       StateSink,

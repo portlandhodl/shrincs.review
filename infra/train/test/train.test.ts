@@ -1039,7 +1039,8 @@ describe("Train.cycle (ADR 5098)", () => {
         pull(1),
         pr2Moved ? pull(2, { headRefOid: "e".repeat(40) }) : pull(2),
       ]);
-      const layer = makeTrainLayer(cfg("live"), ghLayer, { verdict: verdictLayer });
+      // The move is simulated at the verdict step, just before the push: keep that step the first verdict call here.
+      const layer = makeTrainLayer(cfg("live", { verdictPrefetch: false }), ghLayer, { verdict: verdictLayer });
       const r = await Effect.runPromise(
         Effect.gen(function* () {
           const t = yield* Train.Service;
@@ -1055,6 +1056,60 @@ describe("Train.cycle (ADR 5098)", () => {
       expect(verdictCalls).toEqual([[1, 2], [1]]);
       expect(() => g(remote, "merge-base", "--is-ancestor", heads.get(2)!, "main")).toThrow();
       expect(g(remote, "merge-base", "--is-ancestor", heads.get(1)!, "main")).toBe("");
+    });
+
+    describe("verdict prefetch", () => {
+      const run = (layer: ReturnType<typeof makeTrainLayer>) =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            const t = yield* Train.Service;
+            yield* t.ensureMirror();
+            return yield* t.cycle();
+          }).pipe(Effect.provide(layer)),
+        );
+      const recording = (decide: (n: number, call: number) => VerdictDecision) => {
+        const calls: { ids: number[]; batchId: string }[] = [];
+        const layer = Layer.succeed(
+          VerdictProvider,
+          VerdictProvider.of({
+            evaluate: (prs, batchId) =>
+              Effect.sync(() => {
+                calls.push({ ids: prs.map((p) => p.number), batchId });
+                return new Map<number, VerdictDecision>(prs.map((p) => [p.number, decide(p.number, calls.length)]));
+              }),
+          }),
+        );
+        return { calls, layer };
+      };
+
+      it("asks every candidate once, before the build, and the verdict step reuses those answers", async () => {
+        setup([1, 2]);
+        const v = recording(() => ({ conclusion: "success", reasons: ["ok"] }));
+        const r = await run(makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1), pull(2)]), { verdict: v.layer }));
+        expect(r.pushed).toMatchObject({ prs: [1, 2], dryRun: false });
+        expect(v.calls).toHaveLength(1);
+        expect(v.calls[0]!.ids.sort()).toEqual([1, 2]);
+        expect(v.calls[0]!.batchId).toMatch(/^train-pre-/);
+      });
+
+      it("asks again at the verdict step for a PR whose early answer was unavailable", async () => {
+        setup([1, 2]);
+        const v = recording((n, call) =>
+          n === 2 && call === 1 ? { conclusion: "unavailable", reasons: [] } : { conclusion: "success", reasons: ["ok"] });
+        const r = await run(makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1), pull(2)]), { verdict: v.layer }));
+        expect(v.calls.map((c) => c.ids)).toEqual([[1, 2], [2]]);
+        expect(r.pushed).toMatchObject({ prs: [1, 2], dryRun: false });
+      });
+
+      it("never pushes a PR whose early verdict failed", async () => {
+        setup([1, 2]);
+        const v = recording((n) =>
+          n === 2 ? { conclusion: "failure", reasons: ["lease-revoked"] } : { conclusion: "success", reasons: ["ok"] });
+        const r = await run(makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1), pull(2)]), { verdict: v.layer }));
+        expect(r.pushed).toMatchObject({ prs: [1], dryRun: false });
+        expect(r.batch?.dropped).toContainEqual({ number: 2, reason: "gate-failed", detail: "merge-group gate: lease-revoked" });
+        expect(() => g(remote, "merge-base", "--is-ancestor", heads.get(2)!, "main")).toThrow();
+      });
     });
 
     it("fails closed when replayed train.verdict fails (does not push, parks and closes the failed PR)", async () => {
@@ -1557,6 +1612,42 @@ describe("Train.cycle (ADR 5098)", () => {
     const packFiles = readdirSync(join(mirrorDir, "objects", "pack"));
     expect(packFiles).toContain("multi-pack-index");
     expect(packFiles.some((f) => f.endsWith(".bitmap"))).toBe(true);
+    expect(existsSync(join(mirrorDir, "objects", "info", "commit-graph"))).toBe(true);
+  });
+
+  it("still writes the multi-pack-index and commit-graph when the repack fails", async () => {
+    setup([1]);
+    const mirrorDir = join(work, "mirror.git");
+    const logs: Record<string, unknown>[] = [];
+    const capture = Logger.make(({ message, fiber }) => {
+      const msg = Array.isArray(message) ? message.join(" ") : String(message);
+      logs.push({ msg, ...fiber.getRef(References.CurrentLogAnnotations) });
+    });
+    let open = [pull(1)];
+    const layer = makeTrainLayer(
+      cfg("live", { gcIntervalMs: 6 * 3600_000 }),
+      fakeGitHubLayer(() => open),
+    ).pipe(Layer.merge(TestClock.layer()), Layer.merge(Logger.layer([capture])));
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-16T12:00:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        yield* t.cycle();
+        // Packs to index, as on a real mirror. Then `repack` refuses this pack.depth; `multi-pack-index write` and
+        // `commit-graph write` do not read it.
+        g(mirrorDir, "repack", "-q", "-d");
+        g(mirrorDir, "config", "pack.depth", "not-a-number");
+        open = [];
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(logs.filter((l) => l.msg === "train.gc-failed").map((l) => l.step)).toEqual(["repack"]);
+    expect(logs.filter((l) => l.msg === "train.gc").map((l) => l.repacked)).toEqual([false]);
+    expect(readdirSync(join(mirrorDir, "objects", "pack"))).toContain("multi-pack-index");
     expect(existsSync(join(mirrorDir, "objects", "info", "commit-graph"))).toBe(true);
   });
 

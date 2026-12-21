@@ -10,6 +10,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -70,6 +71,11 @@ export interface TrainConfig {
   readonly gcPruneExpire?: string;
   /** Per-command timeout (ms) for mirror maintenance commands (default 2 minutes). */
   readonly gcTimeoutMs?: number;
+  /**
+   * Ask for the merge-group verdicts of the candidates while the batch is built and checked, not after (default true).
+   * The verdict step still requires a passing verdict for every head pushed; only the calls move earlier.
+   */
+  readonly verdictPrefetch?: boolean;
 }
 
 export class TrainConfigError extends Schema.TaggedError<TrainConfigError>()(
@@ -1244,26 +1250,38 @@ export const layer = Layer.effect(
             ),
           ),
         );
-      if (!repacked) return false;
-
-      yield* git.run(["prune-packed", "-q"], { timeoutMs }).pipe(
-        Effect.catchTag("TrainGit.CommandError", (e) =>
-          Effect.logWarning("train.gc-failed").pipe(
-            Effect.annotateLogs({ step: "prune-packed", error: e.message.slice(0, 200) }),
-            Effect.asVoid,
+      // A failed repack must not also stop the indexes below: without them every ancestry check and merge on a mirror of
+      // many packs takes most of a second, and the mirror only gets worse (2026-12-21: 1,549 packs, 41 GiB, no
+      // commit-graph, ~0.9 s per `merge-base --is-ancestor`, about six minutes of each batch build).
+      if (repacked) {
+        yield* git.run(["prune-packed", "-q"], { timeoutMs }).pipe(
+          Effect.catchTag("TrainGit.CommandError", (e) =>
+            Effect.logWarning("train.gc-failed").pipe(
+              Effect.annotateLogs({ step: "prune-packed", error: e.message.slice(0, 200) }),
+              Effect.asVoid,
+            ),
           ),
-        ),
-      );
-      st.lastPrunePackedAt = yield* Clock.currentTimeMillis;
+        );
+        st.lastPrunePackedAt = yield* Clock.currentTimeMillis;
 
-      yield* git.run(["prune", `--expire=${pruneExpire}`], { timeoutMs }).pipe(
-        Effect.catchTag("TrainGit.CommandError", (e) =>
-          Effect.logWarning("train.gc-failed").pipe(
-            Effect.annotateLogs({ step: "prune", error: e.message.slice(0, 200) }),
-            Effect.asVoid,
+        yield* git.run(["prune", `--expire=${pruneExpire}`], { timeoutMs }).pipe(
+          Effect.catchTag("TrainGit.CommandError", (e) =>
+            Effect.logWarning("train.gc-failed").pipe(
+              Effect.annotateLogs({ step: "prune", error: e.message.slice(0, 200) }),
+              Effect.asVoid,
+            ),
           ),
-        ),
-      );
+        );
+      } else {
+        yield* git.run(["multi-pack-index", "write"], { timeoutMs }).pipe(
+          Effect.catchTag("TrainGit.CommandError", (e) =>
+            Effect.logWarning("train.gc-failed").pipe(
+              Effect.annotateLogs({ step: "multi-pack-index", error: e.message.slice(0, 200) }),
+              Effect.asVoid,
+            ),
+          ),
+        );
+      }
 
       const graphed = yield* git
         .run(["commit-graph", "write", "--reachable"], { timeoutMs })
@@ -1278,7 +1296,7 @@ export const layer = Layer.effect(
         );
       if (graphed) {
         yield* Effect.logInfo("train.gc").pipe(
-          Effect.annotateLogs({ idle, ms: (yield* Clock.currentTimeMillis) - gcStart }),
+          Effect.annotateLogs({ idle, repacked, ms: (yield* Clock.currentTimeMillis) - gcStart }),
         );
       }
       return graphed;
@@ -1291,8 +1309,12 @@ export const layer = Layer.effect(
       const ms = { fetch: 0, build: 0, checks: 0, verify: 0, verdict: 0, push: 0, total: 0 };
       const report: CycleReport = { at: DateTime.formatIso(DateTime.makeUnsafe(t0)), candidates: 0, ms, graphqlPoints: 0 };
       const cycleVerdict = Option.map(verdictOpt, createCycleVerdictMemo);
+      // Verdicts asked for ahead of the verdict step, while the batch is built and checked (see below).
+      let verdictPrefetch: Fiber.Fiber<void> | undefined;
 
       const finish = Effect.fnUntraced(function* (idle = false) {
+        // A cycle that ends before its verdict step never leaves verdict calls running into the next cycle.
+        if (verdictPrefetch !== undefined) yield* Fiber.interrupt(verdictPrefetch);
         yield* pruneStalePullRefs();
         const gcRan = yield* runMirrorGc({ idle });
         if (!gcRan) yield* prunePackedObjects();
@@ -1331,6 +1353,16 @@ export const layer = Layer.effect(
       let t = yield* Clock.currentTimeMillis;
       const confirmed = yield* confirmGates(cands, report);
       if (confirmed.length === 0) return yield* finish();
+      // Ask for the merge-group verdicts of every confirmed candidate now, alongside the fetch, build and checks rather
+      // than after them: a verdict depends only on (pr, head_sha), never on the batch tree, and the cycle's memo serves
+      // these to the verdict step below. This only moves the calls earlier. The verdict step still requires a passing
+      // verdict for the exact head of every PR in the batch, a head that moved is asked again, and `unavailable` or
+      // wait-only answers are never memoized, so they are asked again there too.
+      if (Option.isSome(cycleVerdict) && cfg.verdictPrefetch !== false) {
+        verdictPrefetch = yield* cycleVerdict.value
+          .evaluate(confirmed.map((c) => ({ number: c.number, head_sha: c.headOid })), `train-pre-${t0}`)
+          .pipe(Effect.asVoid, Effect.ignore, Effect.forkChild);
+      }
       const base = yield* fetchMirror(confirmed.map((c) => c.number));
       ms.fetch = (yield* Clock.currentTimeMillis) - t;
 
@@ -1415,6 +1447,12 @@ export const layer = Layer.effect(
       // The merge-group gate for every PR in the batch (lease, approvals, tier, form), as GitHub's queue gets it today.
       // Verdicts are memoized by (pr, head_sha) within the cycle so rebuilds never re-invoke hygiene for unchanged PRs.
       if (Option.isSome(cycleVerdict)) {
+        if (verdictPrefetch !== undefined) {
+          t = yield* Clock.currentTimeMillis;
+          yield* Fiber.join(verdictPrefetch);
+          verdictPrefetch = undefined;
+          ms.verdict += (yield* Clock.currentTimeMillis) - t;
+        }
         for (let vRound = 0; ; vRound++) {
           t = yield* Clock.currentTimeMillis;
           const v = yield* cycleVerdict.value.evaluate(
