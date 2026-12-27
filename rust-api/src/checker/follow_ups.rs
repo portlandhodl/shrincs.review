@@ -193,28 +193,42 @@ pub fn auto_task_follow_ups_in_repo(
     Ok(select_follow_up_indices(leads, Some(repo), p, bypass_daily_cap, exclude).into_iter().map(|i| leads[i].clone()).collect())
 }
 
+/// Texts that `matches` compares a candidate with, by the rule of `PreparedSimilarity::matches_prepared`.
 #[derive(Default)]
 struct SimilarityPool {
     norms: HashSet<String>,
-    by_token: HashMap<String, Vec<usize>>,
-    items: Vec<PreparedSimilarity>,
+    /// The number of each word, in the order of first use.
+    words: HashMap<String, u32>,
+    /// By word number: the items with that word.
+    by_word: Vec<Vec<u32>>,
+    /// Per item, its word numbers in ascending order.
+    items: Vec<Vec<u32>>,
 }
 
 impl SimilarityPool {
     fn insert(&mut self, item: PreparedSimilarity) {
-        if item.is_empty() {
+        if item.is_empty() || !self.norms.insert(item.norm) {
             return;
         }
-        if !self.norms.insert(item.norm.clone()) {
-            return;
+        let idx = self.items.len() as u32;
+        let mut words: Vec<u32> = item
+            .tokens
+            .into_iter()
+            .map(|t| {
+                let next = self.words.len() as u32;
+                *self.words.entry(t).or_insert(next)
+            })
+            .collect();
+        words.sort_unstable();
+        self.by_word.resize_with(self.words.len(), Vec::new);
+        for &w in &words {
+            self.by_word[w as usize].push(idx);
         }
-        let idx = self.items.len();
-        for tok in &item.tokens {
-            self.by_token.entry(tok.clone()).or_default().push(idx);
-        }
-        self.items.push(item);
+        self.items.push(words);
     }
 
+    /// Looks up the candidate's rarest words first, and stops where no item that is still unseen can reach the similarity.
+    /// The lists of common words name almost every item: with them, an import takes time by the square of the follow-ups.
     fn matches(&self, candidate: &PreparedSimilarity, p: &FollowUpPolicy) -> bool {
         if candidate.is_empty() {
             return false;
@@ -222,21 +236,44 @@ impl SimilarityPool {
         if self.norms.contains(&candidate.norm) {
             return true;
         }
-        if (candidate.tokens.len() as f64) < p.min_tokens {
+        let n = candidate.tokens.len();
+        if (n as f64) < p.min_tokens {
             return false;
         }
-        let mut seen: HashSet<usize> = HashSet::new();
-        for tok in &candidate.tokens {
-            if let Some(list) = self.by_token.get(tok) {
-                for &idx in list {
-                    if seen.insert(idx) && candidate.matches_prepared(&self.items[idx], p) {
-                        return true;
-                    }
+        let enough = |shared: usize, m: usize| shared as f64 / (n + m - shared) as f64 >= p.similarity;
+        let mut words: Vec<u32> = candidate.tokens.iter().filter_map(|t| self.words.get(t).copied()).collect();
+        let mut rarest: Vec<&[u32]> = words.iter().map(|&w| self.by_word[w as usize].as_slice()).collect();
+        rarest.sort_unstable_by_key(|l| l.len());
+        words.sort_unstable();
+        for (i, list) in rarest.iter().enumerate() {
+            // An item that is in none of the lists before shares at most the words from here on.
+            let most = rarest.len() - i;
+            if !enough(most, most) {
+                break;
+            }
+            for &idx in *list {
+                let item = &self.items[idx as usize];
+                let m = item.len();
+                if (m as f64) >= p.min_tokens && enough(most.min(m), m) && enough(shared_words(&words, item), m) {
+                    return true;
                 }
             }
         }
         false
     }
+}
+
+/// How many numbers two ascending lists have in common.
+fn shared_words(a: &[u32], b: &[u32]) -> usize {
+    let (mut i, mut j, mut n) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => (i, j, n) = (i + 1, j + 1, n + 1),
+        }
+    }
+    n
 }
 
 fn build_follow_up_corpus_by_target(repo: &RepoContent, proposed: &[usize], leads: &[DerivedLead]) -> HashMap<String, SimilarityPool> {
@@ -427,4 +464,44 @@ pub fn check_follow_up_task_bounds(path: &str, kind: &str, data: &Value, bounds:
         out.push(err(path, "follow-up.min", format!("follow_ups: task {id} requires at least {} follow-ups in front matter (has {count})", js::number_text(min))));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lookup by rare words finds what a comparison with every earlier item finds.
+    #[test]
+    fn similarity_pool_agrees_with_comparing_every_item() {
+        let mut seed = 7_u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        for similarity in [0.0, 0.5, 0.8, 1.0] {
+            let p = FollowUpPolicy { similarity, min_tokens: 3.0, ..follow_up_policy(&Policy::default()) };
+            let (mut pool, mut all, mut found) = (SimilarityPool::default(), Vec::<PreparedSimilarity>::new(), 0);
+            for _ in 0..600 {
+                // Half are an earlier text with up to three words changed, so that many pairs are near the limit.
+                let mut words: Vec<String> = match next(2) {
+                    0 if !all.is_empty() => all[next(all.len() as u64) as usize].tokens.clone(),
+                    _ => (0..next(14)).map(|_| format!("word{}", next(40))).collect(),
+                };
+                for _ in 0..next(4) {
+                    if !words.is_empty() {
+                        let at = next(words.len() as u64) as usize;
+                        words[at] = format!("word{}", next(60));
+                    }
+                }
+                let text = PreparedSimilarity::new(&words.join(" "));
+                let expected = !text.is_empty()
+                    && all.iter().any(|o| text.norm == o.norm || (text.tokens.iter().any(|t| o.tokens.contains(t)) && text.matches_prepared(o, &p)));
+                assert_eq!(pool.matches(&text, &p), expected, "{similarity} {words:?}");
+                found += usize::from(expected);
+                pool.insert(text.clone());
+                all.push(text);
+            }
+            assert!(found > 20 && found < 600, "{similarity}: {found}");
+        }
+    }
 }
