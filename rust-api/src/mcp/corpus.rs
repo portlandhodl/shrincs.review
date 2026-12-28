@@ -433,15 +433,15 @@ impl Corpus {
             if is_ascii_alnum(w) || !w.is_ascii() {
                 let b_post = base().get(w);
                 let d_post = (!self.derived.is_empty()).then(|| derived().get(w)).flatten();
-                let df = b_post.map_or(0, |(_, any)| any.len()) + d_post.map_or(0, |(_, any)| any.len());
+                let df = b_post.as_ref().map_or(0, |(_, any)| any.len()) + d_post.as_ref().map_or(0, |(_, any)| any.len());
                 if df == 0 {
                     continue;
                 }
                 let (body_w, title_w) = idf_weights(corpus_n, df, informative);
-                if let Some((title, any)) = b_post {
+                if let Some((title, any)) = &b_post {
                     add_postings_weighted(&mut score, &mut matched, 0, title, any, body_w, title_w, informative);
                 }
-                if let Some((title, any)) = d_post {
+                if let Some((title, any)) = &d_post {
                     add_postings_weighted(&mut score, &mut matched, base_len, title, any, body_w, title_w, informative);
                 }
                 continue;
@@ -1352,13 +1352,75 @@ fn intersect_sorted(lists: &[&[u32]]) -> Vec<u32> {
     out
 }
 
-/// The entries with a word in the title, and those with it anywhere.
-type Postings = FxHashMap<u64, (Vec<u32>, Vec<u32>)>;
+/// The entries with a word in the title, and those with it anywhere, in ascending order.
+type Postings = (Vec<u32>, Vec<u32>);
+
+/// Entry numbers in ascending order, each kept as its distance from the one before: seven bits a byte, the lowest first.
+#[derive(Default)]
+struct Packed {
+    bytes: Vec<u8>,
+    last: u32,
+}
+
+impl Packed {
+    fn push(&mut self, i: u32) {
+        let mut gap = i - self.last;
+        self.last = i;
+        while gap >= 0x80 {
+            self.bytes.push(gap as u8 | 0x80);
+            gap >>= 7;
+        }
+        self.bytes.push(gap as u8);
+    }
+}
+
+fn unpack(bytes: &[u8]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(bytes.iter().filter(|b| **b < 0x80).count());
+    let (mut at, mut gap, mut shift) = (0, 0, 0);
+    for b in bytes {
+        gap |= u32::from(b & 0x7f) << shift;
+        shift += 7;
+        if *b < 0x80 {
+            at += gap;
+            out.push(at);
+            (gap, shift) = (0, 0);
+        }
+    }
+    out
+}
+
+/// The words of one shard. Most words are in one entry, and a list of its own for each took more memory than the numbers in it:
+/// here all lists of a shard are in one piece, and a word has its place there.
+#[derive(Default)]
+struct Shard {
+    /// Word -> where its title list starts, where that ends and its list of all entries starts, and where that ends.
+    places: FxHashMap<u64, [u32; 3]>,
+    lists: Vec<u8>,
+}
+
+impl Shard {
+    fn of(words: FxHashMap<u64, (Packed, Packed)>) -> Shard {
+        let mut out = Shard { places: FxHashMap::with_capacity_and_hasher(words.len(), FxBuildHasher), lists: vec![] };
+        let end = |lists: &Vec<u8>| u32::try_from(lists.len()).expect("a shard of the word index is below 4 GiB");
+        for (word, (title, any)) in words {
+            let start = end(&out.lists);
+            out.lists.extend_from_slice(&title.bytes);
+            let middle = end(&out.lists);
+            out.lists.extend_from_slice(&any.bytes);
+            out.places.insert(word, [start, middle, end(&out.lists)]);
+        }
+        out.lists.shrink_to_fit();
+        out
+    }
+}
 
 /// Word -> entries, for ASCII alphanumeric words, compound hyphenated/underscored identifiers
 /// (`FND-081361`, `TASK-083132`, `ossl_ed448_pubkey_verify`), and every Unicode token `tokens` emits
 /// (NFKC-normalised and lowercased). Words are kept as 64-bit hashes.
-struct WordIndex(Vec<Postings>);
+struct WordIndex(Vec<Shard>);
+
+/// Entries whose words are listed at a time while the index is built. The lists of all entries at once took 2.8 GB (2026-12-28).
+const WORDS_BATCH: usize = 8192;
 
 fn hash(word: &[u8]) -> u64 {
     let mut h = FxHasher::default();
@@ -1368,39 +1430,43 @@ fn hash(word: &[u8]) -> u64 {
 
 impl WordIndex {
     fn build(entries: &[Entry]) -> WordIndex {
-        let words: Vec<(Vec<u64>, Vec<u64>)> = entries.par_iter().map(|e| {
-            let collect = |texts: &mut dyn Iterator<Item = &str>| {
-                let mut v = vec![];
-                texts.for_each(|t| {
-                    let lower = t.to_lowercase();
-                    ascii_runs(&lower, |w| v.push(hash(w)));
-                    ident_runs(&lower, |w| v.push(hash(w)));
-                    if !t.is_ascii() {
-                        tokens(t).iter().for_each(|w| v.push(hash(w.as_bytes())));
-                    }
-                });
-                v.sort_unstable();
-                v.dedup();
-                v
-            };
-            (collect(&mut std::iter::once(e.title())), collect(&mut std::iter::once(e.id.as_str()).chain(e.texts().map(|(_, t)| t))))
-        }).collect();
-        WordIndex((0..SHARDS).into_par_iter().map(|shard| {
-            let mut m = Postings::with_hasher(FxBuildHasher);
-            let mine = |w: &&u64| (**w >> 59) as usize == shard;
-            for (i, (title, any)) in words.iter().enumerate() {
-                any.iter().filter(mine).for_each(|w| m.entry(*w).or_default().1.push(i as u32));
-                title.iter().filter(mine).for_each(|w| m.entry(*w).or_default().0.push(i as u32));
-            }
-            m.values_mut().for_each(|(title, any)| { title.shrink_to_fit(); any.shrink_to_fit() });
-            m
-        }).collect())
+        let mut shards: Vec<FxHashMap<u64, (Packed, Packed)>> = (0..SHARDS).map(|_| FxHashMap::default()).collect();
+        for (batch, entries) in entries.chunks(WORDS_BATCH).enumerate() {
+            let words: Vec<(Vec<u64>, Vec<u64>)> = entries.par_iter().map(|e| {
+                let collect = |texts: &mut dyn Iterator<Item = &str>| {
+                    let mut v = vec![];
+                    texts.for_each(|t| {
+                        let lower = t.to_lowercase();
+                        ascii_runs(&lower, |w| v.push(hash(w)));
+                        ident_runs(&lower, |w| v.push(hash(w)));
+                        if !t.is_ascii() {
+                            tokens(t).iter().for_each(|w| v.push(hash(w.as_bytes())));
+                        }
+                    });
+                    v.sort_unstable();
+                    v.dedup();
+                    v
+                };
+                (collect(&mut std::iter::once(e.title())), collect(&mut std::iter::once(e.id.as_str()).chain(e.texts().map(|(_, t)| t))))
+            }).collect();
+            shards.par_iter_mut().enumerate().for_each(|(shard, m)| {
+                let mine = |w: &&u64| (**w >> 59) as usize == shard;
+                for (i, (title, any)) in words.iter().enumerate() {
+                    let i = (batch * WORDS_BATCH + i) as u32;
+                    any.iter().filter(mine).for_each(|w| m.entry(*w).or_default().1.push(i));
+                    title.iter().filter(mine).for_each(|w| m.entry(*w).or_default().0.push(i));
+                }
+            });
+        }
+        WordIndex(shards.into_par_iter().map(Shard::of).collect())
     }
-    fn get_bytes(&self, word: &[u8]) -> Option<&(Vec<u32>, Vec<u32>)> {
+    fn get_bytes(&self, word: &[u8]) -> Option<Postings> {
         let h = hash(word);
-        self.0[(h >> 59) as usize].get(&h)
+        let shard = &self.0[(h >> 59) as usize];
+        let [start, middle, end] = shard.places.get(&h)?.map(|n| n as usize);
+        Some((unpack(&shard.lists[start..middle]), unpack(&shard.lists[middle..end])))
     }
-    fn get(&self, word: &str) -> Option<&(Vec<u32>, Vec<u32>)> {
+    fn get(&self, word: &str) -> Option<Postings> {
         self.get_bytes(word.as_bytes())
     }
 }
@@ -1424,13 +1490,13 @@ fn add_postings_weighted(score: &mut [u32], matched: &mut [u8], offset: usize, t
 /// Collect `(global_entry_idx, in_title)` matches for a compound ASCII query against one index (static or derived).
 fn collect_compound(word: &str, parts: &[&[u8]], index: &WordIndex, entries: &[Entry], offset: usize, out: &mut Vec<(usize, bool)>) {
     let exact = is_ascii_ident(word).then(|| index.get(word)).flatten();
-    let (exact_title, exact_any) = exact.map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
+    let (exact_title, exact_any) = exact.as_ref().map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
     for &entry_idx in exact_any {
         out.push((offset + entry_idx as usize, exact_title.binary_search(&entry_idx).is_ok()));
     }
     // Every entry matching `has_word(_, w)` MUST contain every maximal `[a-z0-9]` run in `w`.
     // Intersect the parts' posting lists so compound/hyphenated/underscored queries stay O(min posting list).
-    let part_postings: Option<Vec<&(Vec<u32>, Vec<u32>)>> = parts.iter().map(|p| index.get_bytes(p)).collect();
+    let part_postings: Option<Vec<Postings>> = parts.iter().map(|p| index.get_bytes(p)).collect();
     let Some(part_postings) = part_postings else { return };
     let any_lists: Vec<&[u32]> = part_postings.iter().map(|(_, any)| any.as_slice()).collect();
     let candidates = intersect_sorted(&any_lists);
@@ -1583,12 +1649,32 @@ mod tests {
             "text": { "title": "Naïve ﬁeld notes", "body": "Kōan and the counter" },
         }));
         let index = WordIndex::build(&[entry]);
-        let postings = |w: &str| index.get(w).map(|(title, any)| (title.as_slice(), any.as_slice()));
-        assert_eq!(postings("naïve"), Some((&[0][..], &[0][..])));
-        assert_eq!(postings("field"), Some((&[0][..], &[0][..])));
-        assert_eq!(postings("kōan"), Some((&[][..], &[0][..])));
-        assert_eq!(postings("counter"), Some((&[][..], &[0][..])));
+        let postings = |w: &str| index.get(w);
+        assert_eq!(postings("naïve"), Some((vec![0], vec![0])));
+        assert_eq!(postings("field"), Some((vec![0], vec![0])));
+        assert_eq!(postings("kōan"), Some((vec![], vec![0])));
+        assert_eq!(postings("counter"), Some((vec![], vec![0])));
         assert!(index.get("absent").is_none());
+    }
+
+    /// Over several batches, every word has the entries that a plain walk over them finds, in order.
+    #[test]
+    fn word_index_lists_agree_with_a_plain_walk() {
+        let title = |i: usize| format!("part{} every", i % 7);
+        let body = |i: usize| format!("word{} only-{i} {}", i % 300, if i.is_multiple_of(5_000) { "rare" } else { "" });
+        let n = 2 * WORDS_BATCH + 100;
+        let entries: Vec<Entry> = (0..n).map(|i| Entry::from_json(&json!({ "id": format!("GRV-{i}"), "kind": "graveyard", "text": { "title": title(i), "body": body(i) } }))).collect();
+        let index = WordIndex::build(&entries);
+        for word in ["every", "part0", "part6", "word0", "word299", "rare", "only", "only-0", "only-8191", "only-8192", "only-16483", "grv-16384", "absent"] {
+            let has = |text: String| text.split(' ').any(|w| w == word || w.split('-').any(|w| w == word));
+            let titles: Vec<u32> = (0..n).filter(|&i| has(title(i))).map(|i| i as u32).collect();
+            let any: Vec<u32> = (0..n).filter(|&i| has(title(i)) || has(body(i)) || format!("grv-{i}") == word).map(|i| i as u32).collect();
+            assert_eq!(index.get(word), (!any.is_empty()).then_some((titles, any)), "{word}");
+        }
+        let mut packed = Packed::default();
+        let numbers = [0, 0, 1, 127, 128, 255, 16_384, 2_097_152, u32::MAX];
+        numbers.iter().for_each(|&i| packed.push(i));
+        assert_eq!(unpack(&packed.bytes), numbers);
     }
 
     #[test]
