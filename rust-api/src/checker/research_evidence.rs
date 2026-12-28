@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{collections::{HashMap, HashSet}, sync::Arc};
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NarrowerClaim {
     pub review_id: String,
     /// Reviewer text. Envelope before sending to an agent.
@@ -26,7 +26,7 @@ pub struct MethodResultCounts {
 }
 
 /// An absent field is left out. The order of the fields is that of the JSON.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ResearchEvidence {
     /// "accepted" | "pending" | "closed" | "reported" | "verified" | "disputed" | "superseded"
     pub group: &'static str,

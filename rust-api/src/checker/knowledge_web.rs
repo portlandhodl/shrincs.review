@@ -108,7 +108,76 @@ pub struct LiveRecordFact {
     pub created: String,
 }
 
+/// The records of an atlas by ID, in the order they were added. An atlas made after another one has the records that are the
+/// same in both in memory once.
+#[derive(Clone, Debug, Default)]
+pub struct Facts(Map<Arc<LiveRecordFact>>);
+
+impl Facts {
+    pub fn get(&self, id: &str) -> Option<&LiveRecordFact> {
+        self.0.get(id).map(|r| &**r)
+    }
+    pub fn get_index(&self, i: usize) -> Option<(&String, &LiveRecordFact)> {
+        self.0.get_index(i).map(|(id, r)| (id, &**r))
+    }
+    pub fn get_index_of(&self, id: &str) -> Option<usize> {
+        self.0.get_index_of(id)
+    }
+    pub fn contains_key(&self, id: &str) -> bool {
+        self.0.contains_key(id)
+    }
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &LiveRecordFact> + ExactSizeIterator + Clone {
+        self.0.values().map(|r| &**r)
+    }
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&String, &LiveRecordFact)> + ExactSizeIterator + Clone {
+        self.0.iter().map(|(id, r)| (id, &**r))
+    }
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &String> + ExactSizeIterator + Clone {
+        self.0.keys()
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// How many records are the same place in memory as in `other`.
+    pub fn shared_with(&self, other: &Facts) -> usize {
+        self.0.iter().filter(|(id, r)| other.0.get(*id).is_some_and(|o| Arc::ptr_eq(o, r))).count()
+    }
+}
+
+impl std::ops::Index<usize> for Facts {
+    type Output = LiveRecordFact;
+    fn index(&self, i: usize) -> &LiveRecordFact {
+        &self.0[i]
+    }
+}
+
+impl std::ops::Index<&str> for Facts {
+    type Output = LiveRecordFact;
+    fn index(&self, id: &str) -> &LiveRecordFact {
+        &self.0[id]
+    }
+}
+
 impl LiveRecordFact {
+    /// Whether nothing differs. `pinned` must be the same record in memory: an equal one of an older content would keep that alive.
+    fn same(&self, o: &LiveRecordFact) -> bool {
+        // Without `..`: a new field does not compile until it is compared.
+        let LiveRecordFact {
+            id, kind, path, finding_type, stratum, sublayer, sha256, state, severity, amnesty_promoted_to, misalignment_origin, reproduction, parent_task, pin_hint, pin_paths,
+            pinned, baseline, targets, title, summary, assumptions, boundary_tested, boundary_truncated_fields, evidence_summary, authors, created,
+        } = self;
+        *id == o.id && *kind == o.kind && *path == o.path && *finding_type == o.finding_type && *stratum == o.stratum && *sublayer == o.sublayer && *sha256 == o.sha256
+            && *state == o.state && *severity == o.severity && *amnesty_promoted_to == o.amnesty_promoted_to && *misalignment_origin == o.misalignment_origin
+            && *reproduction == o.reproduction && *parent_task == o.parent_task && *pin_hint == o.pin_hint && *pin_paths == o.pin_paths
+            && match (pinned, &o.pinned) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false }
+            && *baseline == o.baseline && *targets == o.targets && *title == o.title && *summary == o.summary && *assumptions == o.assumptions
+            && *boundary_tested == o.boundary_tested && *boundary_truncated_fields == o.boundary_truncated_fields && *evidence_summary == o.evidence_summary
+            && *authors == o.authors && *created == o.created
+    }
+
     pub fn pin_refs(&self) -> &[Value] {
         self.pinned.as_ref().map_or(&[], |r| list(r, "pins"))
     }
@@ -226,7 +295,7 @@ pub struct KnowledgeAtlas {
     /// `strataPolicy` is read from its `strata`.
     pub policy: Arc<Policy>,
     pub strata: IndexMap<Stratum, StratumSummary>,
-    pub records: Map<LiveRecordFact>,
+    pub records: Facts,
     pub curated_node_ids: IndexSet<String, FxBuildHasher>,
     /// Undirected 1-hop adjacency among curated graph nodes (`SPC-*`, `COD-*`, `CON-*`, `IMP-*`, `PRF-*`, `PIN-*`, etc.).
     pub curated_neighbors: Map<Vec<String>>,
@@ -255,6 +324,8 @@ pub struct BuildAtlasOptions<'a> {
     pub live_task_states: Option<&'a HashMap<String, String>>,
     /// Compute SHA-256 over every record body eagerly (needed only when generating shard Merkle roots).
     pub compute_all_shas: bool,
+    /// An atlas made before. What is the same in both is taken from it, to be in memory once. It changes nothing in the result.
+    pub like: Option<&'a KnowledgeAtlas>,
 }
 
 /// The task a lease context is made for.
@@ -302,7 +373,7 @@ pub fn is_active_hold(r: &LiveRecordFact) -> bool {
 }
 
 /// Historical syntheses remain addressable. Only accepted, current inputs can replace live coverage.
-pub fn is_current_topic(t: &TopicCluster, records: &Map<LiveRecordFact>) -> bool {
+pub fn is_current_topic(t: &TopicCluster, records: &Facts) -> bool {
     !t.authored || (t.authored_status.as_deref() == Some("accepted") && t.freshness == "fresh"
         && t.digest_ids.iter().all(|id| records.get(id).is_some_and(|d| d.kind == "web-digest" && d.state == "accepted")))
 }
@@ -347,7 +418,7 @@ fn inputs(n: &RecordFile, key: &str) -> Vec<WebRecordInput> {
     }).collect()
 }
 
-fn evaluate_web_node_freshness(id: &str, recorded_root: &str, declared: &[WebRecordInput], live_facts: &Map<LiveRecordFact>, rules: &Rules) -> WebFreshness {
+fn evaluate_web_node_freshness(id: &str, recorded_root: &str, declared: &[WebRecordInput], live_facts: &Facts, rules: &Rules) -> WebFreshness {
     let (mut dirty, mut live_inputs, mut immediate) = (vec![], vec![], false);
     let min_immediate = rules.synthesis("refresh_immediate_on_severity_at_least").and_then(Value::as_str).and_then(sev_order).unwrap_or(2);
     for inp in declared {
@@ -479,6 +550,7 @@ struct NodeText {
 
 /// The atlas while it is built.
 struct Builder<'a> {
+    like: Option<&'a KnowledgeAtlas>,
     strata: Strata<'a>,
     rules: Rules<'a>,
     compute_all_shas: bool,
@@ -487,7 +559,7 @@ struct Builder<'a> {
     node_text: HashMap<String, NodeText>,
     curated_node_ids: IndexSet<String, FxBuildHasher>,
     inherited: IndexMap<String, Stratum>,
-    records: Map<LiveRecordFact>,
+    records: Facts,
     edges_out: Map<Vec<Arc<LineageEdge>>>,
     edges_in: Map<Vec<Arc<LineageEdge>>>,
     web_freshness: Map<WebFreshness>,
@@ -525,7 +597,8 @@ impl<'a> Builder<'a> {
     }
 
     fn put(&mut self, r: LiveRecordFact) {
-        self.records.insert(r.id.clone(), r);
+        let known = self.like.and_then(|a| a.records.0.get(&r.id)).filter(|k| k.same(&r)).cloned();
+        self.records.0.insert(r.id.clone(), known.unwrap_or_else(|| Arc::new(r)));
     }
 
     fn stratum_of(&self, input: LocusInput) -> Stratum {
@@ -544,7 +617,8 @@ impl<'a> Builder<'a> {
         if from.is_empty() || to.is_empty() || from == to || self.edges_out.get(from).is_some_and(|l| l.iter().any(|e| e.to == to && e.relation == relation)) {
             return;
         }
-        let edge = Arc::new(LineageEdge { from: from.to_owned(), to: to.to_owned(), relation });
+        let known = self.like.and_then(|a| a.edges_out.get(from)?.iter().find(|e| e.to == to && e.relation == relation)).cloned();
+        let edge = known.unwrap_or_else(|| Arc::new(LineageEdge { from: from.to_owned(), to: to.to_owned(), relation }));
         for (edges, id) in [(&mut self.edges_out, from), (&mut self.edges_in, to)] {
             match edges.get_mut(id) {
                 Some(l) => l.push(edge.clone()),
@@ -785,6 +859,7 @@ pub fn build_knowledge_atlas(repo: &RepoContent, opts: BuildAtlasOptions) -> Res
         needed_shas.extend(list(n, "records").iter().chain(list(n, "digests")).filter_map(|r| r.as_object()?.get("id")?.as_str()));
     }
     let mut b = Builder {
+        like: opts.like,
         strata: Strata::of(&policy)?, rules: Rules::of(&policy), compute_all_shas: opts.compute_all_shas, needed_shas, node_meta: Default::default(), node_text: Default::default(),
         curated_node_ids: Default::default(), inherited: Default::default(), records: Default::default(), edges_out: Default::default(), edges_in: Default::default(),
         web_freshness: Default::default(), topics: Default::default(), topics_by_target: Default::default(),
@@ -1144,7 +1219,7 @@ pub fn build_knowledge_atlas(repo: &RepoContent, opts: BuildAtlasOptions) -> Res
     })
 }
 
-fn current_first(a: &TopicCluster, b: &TopicCluster, records: &Map<LiveRecordFact>) -> Ordering {
+fn current_first(a: &TopicCluster, b: &TopicCluster, records: &Facts) -> Ordering {
     is_current_topic(b, records).cmp(&is_current_topic(a, records))
 }
 
@@ -1606,11 +1681,11 @@ pub fn build_lease_knowledge_context(ctx: &Ctx, atlas: Option<&KnowledgeAtlas>, 
         graph.extend(atlas.curated_neighbors.get(*t).into_iter().flatten().map(String::as_str));
     }
     graph.retain(|id| atlas.curated_node_ids.contains(*id));
-    let graph_nodes: Vec<Value> = graph.iter().take(6).filter_map(|id| atlas.records.get(*id))
+    let graph_nodes: Vec<Value> = graph.iter().take(6).filter_map(|id| atlas.records.get(id))
         .map(|n| row(n, json!({ "id": n.id, "kind": n.kind, "stratum": n.stratum }), Value::Null, 280)).collect();
 
     let shown: Vec<Value> = upstream_pairs.iter().take(5).map(|(from, relation)| json!({ "from": from, "relation": relation })).collect();
-    let primary = targets.iter().copied().find(|t| !t.starts_with("ASK-") && atlas.records.contains_key(*t));
+    let primary = targets.iter().copied().find(|t| !t.starts_with("ASK-") && atlas.records.contains_key(t));
     let curl_args = match primary {
         Some(t) => json!({ "target": t }),
         None if atlas.records.contains_key(input.task_id) => json!({ "target": input.task_id }),
@@ -1673,7 +1748,7 @@ pub fn plan_digest_shards(atlas: &KnowledgeAtlas, reservations: &IndexMap<String
         }
         let covered: HashSet<&str> = published.iter().flat_map(|(_, ids)| ids).copied().filter(|id| eligible.contains_key(id)).collect();
         let mut add = |shard_id: &str, ids: &[&str], existing: bool| {
-            let facts: Vec<&LiveRecordFact> = ids.iter().filter_map(|id| atlas.records.get(*id)).collect();
+            let facts: Vec<&LiveRecordFact> = ids.iter().filter_map(|id| atlas.records.get(id)).collect();
             let size = ids.len() as f64;
             let blocked_reason = if facts.len() != ids.len() {
                 Some("missing-input")
@@ -1701,7 +1776,7 @@ pub fn plan_digest_shards(atlas: &KnowledgeAtlas, reservations: &IndexMap<String
         let taken = published.iter().map(|p| p.0).chain(reservations.keys().map(String::as_str)).filter_map(|id| id.strip_prefix(prefix.as_str()))
             .filter(|n| (4..=12).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())).filter_map(|n| n.parse::<i64>().ok());
         let mut seq = taken.max().unwrap_or(0) + 1;
-        for (id, members) in reservations.iter().filter(|(id, _)| id.starts_with(&prefix) && !atlas.records.contains_key(*id)) {
+        for (id, members) in reservations.iter().filter(|(id, _)| id.starts_with(&prefix) && !atlas.records.contains_key(id)) {
             add(id, &members.iter().map(String::as_str).collect::<Vec<_>>(), false);
         }
         let mut candidates: Vec<&str> = eligible.keys().copied().filter(|id| !covered.contains(id) && !reserved.contains(id)).collect();

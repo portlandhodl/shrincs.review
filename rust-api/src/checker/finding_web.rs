@@ -796,7 +796,7 @@ pub fn build_finding_web_with_index(ctx: &Ctx, atlas: &KnowledgeAtlas, index: &F
         if strata.len() >= 2 {
             let mut ids = sorted(ids.iter().copied());
             ids.truncate(12);
-            bridges.push((anchor, atlas.records.get(*anchor).map_or("anchor", |r| &r.kind), in_order(strata), ids));
+            bridges.push((anchor, atlas.records.get(anchor).map_or("anchor", |r| &r.kind), in_order(strata), ids));
         }
     }
     for f in &selected {
@@ -820,7 +820,7 @@ pub fn build_finding_web_with_index(ctx: &Ctx, atlas: &KnowledgeAtlas, index: &F
     let themes: Vec<Value> = themes.into_iter().take(12).map(|(theme, ids)| json!({ "theme": theme, "count": ids.len(), "finding_ids": first(&sorted(ids), 15) })).collect();
 
     // 6. Build compact clusters (by_anchor, by_pin_path, components)
-    let members = |ids: &[&str]| ids.iter().filter_map(|id| atlas.records.get(*id)).collect::<Vec<_>>();
+    let members = |ids: &[&str]| ids.iter().filter_map(|id| atlas.records.get(id)).collect::<Vec<_>>();
     let by_anchor_view: Vec<Value> = hubs(&by_anchor).into_iter().map(|(anchor, ids)| {
         let (r, of) = (atlas.records.get(anchor), members(ids));
         let mut v = json!({

@@ -4,6 +4,7 @@
 //! and drops replaced atlases strictly outside locks.
 use crate::{
     checker::{
+        follow_ups::follow_up_leads,
         knowledge_web::{BuildAtlasOptions, KnowledgeAtlas, build_knowledge_atlas},
         model::RepoContent,
         policy::Policy,
@@ -68,6 +69,20 @@ struct SharedAtlasCache {
     maker: OneMaker,
 }
 
+/// The atlas made last, for a work packet or the MCP index, while something still has it.
+#[derive(Default)]
+struct LastAtlas(Mutex<Weak<KnowledgeAtlas>>);
+
+/// `build_knowledge_atlas`, with what is the same in the atlas made last taken from there. Each one alone takes 1.7 GB, and up to
+/// four are there at a time: one for the work packets and one for the MCP index, and their replacements.
+pub(crate) fn build_atlas(ctx: &Ctx, repo: &RepoContent, opts: BuildAtlasOptions) -> Res<Arc<KnowledgeAtlas>> {
+    let last = ctx.app.state.get(LastAtlas::default);
+    let like = last.0.lock().upgrade();
+    let atlas = Arc::new(build_knowledge_atlas(repo, BuildAtlasOptions { like: like.as_deref(), ..opts })?);
+    *last.0.lock() = Arc::downgrade(&atlas);
+    Ok(atlas)
+}
+
 /// Whether the shared cache already holds an up-to-date atlas for `(repo, ctx.policy, stamp)`.
 pub(crate) fn ready(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<bool> {
     let stamp = atlas_stamp(ctx)?;
@@ -91,10 +106,11 @@ pub(crate) fn get_atlas(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Arc<Knowledge
     cache.maker.get_once(ctx, "knowledge-atlas", kept, || {
         let _job = ctx.app.heavy_job("knowledge-atlas");
         let dctx = memoized_reads(derive_ctx(ctx, Some(repo))?);
-        let atlas = Arc::new(build_knowledge_atlas(
-            repo,
-            BuildAtlasOptions { policy: Some(ctx.policy.clone()), dctx: Some(&dctx), ..Default::default() },
-        )?);
+        let follow_ups = follow_up_leads(repo);
+        let atlas = build_atlas(
+            ctx, repo,
+            BuildAtlasOptions { policy: Some(ctx.policy.clone()), dctx: Some(&dctx), follow_ups: Some(&follow_ups.0), ..Default::default() },
+        )?;
         let old = cache.last.lock().replace(Entry {
             repo: Arc::downgrade(repo),
             policy: ctx.policy.clone(),

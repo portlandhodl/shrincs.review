@@ -876,7 +876,7 @@ fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> R
         (prev.atlas.clone(), prev.finding_web.clone(), prev.atlas_built_at_ms)
     } else {
         let outcomes_vec: Vec<FindingOutcome> = outcomes.values().cloned().collect();
-        let atlas = Arc::new(build_knowledge_atlas(repo, BuildAtlasOptions {
+        let atlas = crate::atlas_cache::build_atlas(ctx, repo, BuildAtlasOptions {
             policy: Some(ctx.policy.clone()),
             outcomes: Some(&outcomes_vec),
             node_statuses: Some(&prev.node_statuses),
@@ -885,7 +885,7 @@ fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> R
             assessments: Some(&prev.assessments),
             live_task_states: Some(&prev.live_task_states),
             ..Default::default()
-        })?);
+        })?;
         (atlas, Arc::new(OnceLock::new()), now_ms)
     };
 
@@ -1158,10 +1158,10 @@ fn build(ctx: &Ctx, repo: Option<&Arc<RepoContent>>) -> Res<Corpus> {
         }
     }
     let (derived, derived_index, derived_lower_index, derived_incoming) = build_derived_entries(&base, &derived_all.graveyard);
-    let atlas = Arc::new(build_knowledge_atlas(repo, BuildAtlasOptions {
+    let atlas = crate::atlas_cache::build_atlas(ctx, repo, BuildAtlasOptions {
         policy: Some(ctx.policy.clone()), outcomes: Some(&derived_all.findings), node_statuses: Some(&derived_all.nodes), follow_ups: Some(&base.follow_ups), dctx: Some(&assessment),
         assessments: Some(&derived_all.assessments), live_task_states: Some(&live_task_states), ..Default::default()
-    })?);
+    })?;
     Ok(Corpus {
         live, derived, derived_index, derived_lower_index, derived_incoming, derived_words: OnceLock::new(), outcomes, follow_up_tasks,
         live_task_states: Arc::new(live_task_states), node_statuses: Arc::new(derived_all.nodes), assessments: Arc::new(derived_all.assessments),

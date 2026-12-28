@@ -1229,7 +1229,7 @@ pub fn context_pack(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> 
     });
     let topic_cap = if compact { n.min(3) } else { n };
     topics.truncate(topic_cap);
-    let fact = target.and_then(|t| c.atlas.records.get(t)).or_else(|| anchors.iter().find_map(|id| c.atlas.records.get(*id)));
+    let fact = target.and_then(|t| c.atlas.records.get(t)).or_else(|| anchors.iter().find_map(|id| c.atlas.records.get(id)));
     let origin = &ctx.config.site_origin;
     let topic_views: Vec<Value> = topics.iter().map(|t| json!({
         "id": t.id, "slug": t.slug, "stratum": t.stratum, "authored": t.authored, "freshness": t.freshness, "risk_score": js::num(t.risk_score), "invariant_score": js::num(t.invariant_score),
@@ -2093,7 +2093,7 @@ fn topic_synthesis(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> {
     // Split by actual support before applying the size cap. A merged null result may have no reviews.
     let group = |name: &str| -> Vec<String> {
         [&top.finding_ids, &top.hold_ids, &top.inactive_graveyard_ids, &top.upgraded_graveyard_ids].into_iter().flatten()
-            .filter(|id| c.atlas.records.get(*id).and_then(|r| r.evidence_group()) == Some(name)).cloned().collect()
+            .filter(|id| c.atlas.records.get(id).and_then(|r| r.evidence_group()) == Some(name)).cloned().collect()
     };
     let groups = ["accepted", "verified", "pending", "closed", "reported", "disputed", "superseded"].map(group);
     let section = |ids: &[String]| json!({ "total": ids.len(), "items": briefs(ids) });
