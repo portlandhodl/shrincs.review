@@ -1063,6 +1063,9 @@ pub fn build_knowledge_atlas(repo: &RepoContent, opts: BuildAtlasOptions) -> Res
     }
 
     // 8b. Ensure every task appears in task_ids / open_task_ids / counts for every topic whose anchors match any of its targets.
+    // Each task is visited once per topic, so only the ids that the clusters start with can repeat. A topic can have 100,000 tasks.
+    let ids = |list: &[String]| list.iter().cloned().collect::<HashSet<String>>();
+    let listed: HashMap<String, (HashSet<String>, HashSet<String>)> = b.topics.iter().map(|(id, t)| (id.clone(), (ids(&t.task_ids), ids(&t.open_task_ids)))).collect();
     for r in b.records.values().filter(|r| r.kind == "task") {
         let open = is_open_task(&r.state);
         let mut matched_topics: IndexSet<String> = IndexSet::new();
@@ -1073,11 +1076,11 @@ pub fn build_knowledge_atlas(repo: &RepoContent, opts: BuildAtlasOptions) -> Res
         }
         for tid in matched_topics {
             if let Some(topic) = b.topics.get_mut(&tid) {
-                if !topic.task_ids.iter().any(|id| id == &r.id) {
+                if !listed[&tid].0.contains(&r.id) {
                     topic.task_ids.push(r.id.clone());
                     topic.counts.tasks = topic.task_ids.len() as i64;
                 }
-                if open && !topic.open_task_ids.iter().any(|id| id == &r.id) {
+                if open && !listed[&tid].1.contains(&r.id) {
                     topic.open_task_ids.push(r.id.clone());
                     topic.counts.tasks_open = topic.open_task_ids.len() as i64;
                 }
