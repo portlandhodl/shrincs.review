@@ -408,6 +408,16 @@ impl PreparedSimilarity {
         self.norm.is_empty()
     }
 
+    /// The normalised text.
+    pub fn norm(&self) -> &str {
+        &self.norm
+    }
+
+    /// Its distinct words.
+    pub fn tokens(&self) -> &[String] {
+        &self.tokens
+    }
+
     /// Mathematically equivalent to `similar(a, b, p)` when both texts are pre-prepared.
     pub fn matches_prepared(&self, other: &PreparedSimilarity, p: &FollowUpPolicy) -> bool {
         if self.norm.is_empty() || other.norm.is_empty() {

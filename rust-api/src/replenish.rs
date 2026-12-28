@@ -11,7 +11,7 @@ use crate::mirror_feedback::mirror_learning_index;
 use crate::{
     audit::{AuditInput, append_audit},
     checker::{
-        follow_ups::{PreparedSimilarity, follow_up_leads, follow_up_policy},
+        follow_ups::{PreparedSimilarity, follow_up_policy},
         knowledge_web::{DigestShardPlan, KnowledgeAtlas, WebRecordInput, compute_inputs_merkle_root, plan_digest_shards, record_content_sha256},
         locus::classify_target_id_stratum,
         model::{RecordFile, RepoContent, Stratum},
@@ -1433,8 +1433,7 @@ fn sourced_duplicate(ctx: &Ctx, title: &str, question: &str, after_rowid: Option
             [],
         )?,
     };
-    // Comparing with every entry, task, finding, graveyard record and lead takes seconds and needs no connection: the writer is free
-    // meanwhile.
+    // Comparing needs no connection, and the first question of a content may have to make the index: the writer is free meanwhile.
     ctx.db.compute_released(|| {
         let (pt, pq) = (PreparedSimilarity::new(title), PreparedSimilarity::new(question));
         let hit = |t: Option<&str>| t.is_some_and(|t| !t.is_empty() && (pt.matches(t, &p) || pq.matches(t, &p)));
@@ -1447,24 +1446,7 @@ fn sourced_duplicate(ctx: &Ctx, title: &str, question: &str, after_rowid: Option
         if after_rowid.is_some() {
             return None;
         }
-        let repo = ctx.repo.as_ref()?;
-        let groups: [(Vec<&Arc<RecordFile>>, &[&str]); 3] = [
-            (repo.tasks.iter().collect(), &["title"]),
-            (repo.findings.iter().map(|b| &b.finding).collect(), &["title", "claim"]),
-            (repo.leads.iter().collect(), &["title", "hypothesis"]),
-        ];
-        let record = groups.iter().find_map(|(records, keys)| records.iter().find(|r| keys.iter().any(|k| hit(r.str(k)))));
-        if let Some(r) = record {
-            return Some(r.id().to_owned());
-        }
-        // Screen graveyard `summary` / `what_was_tried` on the active baseline in addition to `title` (#150029).
-        if let Some(g) = repo.graveyard.iter().find(|r| {
-            let active_baseline = r.str("baseline").is_none_or(|b| b.is_empty() || b == repo.baseline_current);
-            hit(r.str("title")) || (active_baseline && (hit(r.str("summary")) || hit(r.str("what_was_tried"))))
-        }) {
-            return Some(g.id().to_owned());
-        }
-        follow_up_leads(repo).0.iter().find(|d| hit(Some(&d.title)) || hit(Some(&d.question))).map(|d| d.id.clone())
+        crate::existing_work::repeated_work(ctx.repo.as_ref()?, title, question, &p)
     })
 }
 

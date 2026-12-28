@@ -7,7 +7,7 @@
 //! someone else's finding from the task is accepted.
 use crate::{
     audit::{AuditInput, append_audit},
-    checker::{envelope::{envelope, new_boundary}, follow_ups::{PreparedSimilarity, follow_up_leads, follow_up_policy}},
+    checker::{envelope::{envelope, new_boundary}, follow_ups::{PreparedSimilarity, follow_up_policy}},
     context::Ctx,
     db::Args,
     implementers::{AskInput, AskKind, EntryRow, ask_policy, asks_today, contributor_text, is_implementer, open_ask_task, store_ask},
@@ -246,9 +246,7 @@ fn duplicate_in_entries(ctx: &Ctx, title: &str, question: &str, except: Option<&
 fn duplicate_in_follow_ups(ctx: &Ctx, title: &str, question: &str) -> Option<String> {
     let repo = ctx.repo.as_deref()?;
     let p = follow_up_policy(&ctx.policy);
-    let (pt, pq) = (PreparedSimilarity::new(title), PreparedSimilarity::new(question));
-    let hit = |texts: [&str; 2]| texts.iter().any(|t| pt.matches(t, &p) || pq.matches(t, &p));
-    follow_up_leads(repo).0.iter().find(|d| d.state == "proposed" && hit([&d.title, &d.question])).map(|d| d.id.clone())
+    crate::existing_work::repeated_follow_up(repo, title, question, &p)
 }
 
 /// The open question or follow-up this one nearly repeats, if any: the follow-up rule (ADR 0016; `follow_ups.similarity`

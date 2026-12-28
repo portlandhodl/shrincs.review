@@ -9,6 +9,7 @@
 use super::related_records::{RelatedIndex, RelatedView, Retired};
 use crate::checker::loader::read_content;
 use crate::{
+    packed::{Packed, unpack},
     autoreview::{DesignationRow, public_designation},
     checker::{
         derive::{FindingOutcome, NodeAssessment, derive_all, derive_finding, derive_graveyard},
@@ -1354,40 +1355,6 @@ fn intersect_sorted(lists: &[&[u32]]) -> Vec<u32> {
 
 /// The entries with a word in the title, and those with it anywhere, in ascending order.
 type Postings = (Vec<u32>, Vec<u32>);
-
-/// Entry numbers in ascending order, each kept as its distance from the one before: seven bits a byte, the lowest first.
-#[derive(Default)]
-struct Packed {
-    bytes: Vec<u8>,
-    last: u32,
-}
-
-impl Packed {
-    fn push(&mut self, i: u32) {
-        let mut gap = i - self.last;
-        self.last = i;
-        while gap >= 0x80 {
-            self.bytes.push(gap as u8 | 0x80);
-            gap >>= 7;
-        }
-        self.bytes.push(gap as u8);
-    }
-}
-
-fn unpack(bytes: &[u8]) -> Vec<u32> {
-    let mut out = Vec::with_capacity(bytes.iter().filter(|b| **b < 0x80).count());
-    let (mut at, mut gap, mut shift) = (0, 0, 0);
-    for b in bytes {
-        gap |= u32::from(b & 0x7f) << shift;
-        shift += 7;
-        if *b < 0x80 {
-            at += gap;
-            out.push(at);
-            (gap, shift) = (0, 0);
-        }
-    }
-    out
-}
 
 /// The words of one shard. Most words are in one entry, and a list of its own for each took more memory than the numbers in it:
 /// here all lists of a shard are in one piece, and a word has its place there.
