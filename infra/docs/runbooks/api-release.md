@@ -20,7 +20,8 @@ sudo /usr/local/sbin/shrincs-install-release <version> <sha256>
 ```
 - **Before anything changes,** the new program has to run on the host and accept its settings and content. If not, the
   installer says `nothing changed`.
-- **If the new release does not become healthy** within 120 seconds, or ends twice, the installer goes back to the release
+- **If the new release does not become healthy** within 300 seconds, ends twice, or misses three checks of `/api/v1/status` in a
+  row in the 300 seconds after that, the installer goes back to the release
   before by itself. It then ends with an error and says which release runs.
 
 ## Go back

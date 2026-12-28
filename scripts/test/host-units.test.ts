@@ -1,6 +1,6 @@
 // infra/host: systemd units carry the required hardening and no secrets; timers fire every 15 minutes; the
 // Litestream template syncs every 60 s to backups/web-wal; the api.env contract is documented and consistent.
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -98,7 +98,8 @@ describe("systemd units", () => {
     expect(units["litestream.service"]!.unit.Service!.Environment).toContain("AWS_S3_US_EAST_1_REGIONAL_ENDPOINT=regional");
     const install = readFileSync(join(hostDir, "install.sh"), "utf8");
     expect(install).toMatch(/env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy\s*\\\s*\n\s*AWS_REGION="\$\{CFG\[AWS_REGION\]\}" AWS_S3_US_EAST_1_REGIONAL_ENDPOINT=regional NO_PROXY=/);
-    expect(install).toMatch(/HEALTHZ_TIMEOUT="\$\{SHRINCS_HEALTHZ_TIMEOUT:-.* echo 120 \|\| echo 300\)\}"/);
+    expect(install).toContain('HEALTHZ_TIMEOUT="${SHRINCS_HEALTHZ_TIMEOUT:-300}"');
+    expect(install).toContain("SHRINCS_FROM_FAILED=1 SHRINCS_HEALTHZ_TIMEOUT=300 ");
     const api = units["shrincs-api.service"]!.unit;
     expect(Number(api.Service!.TimeoutStartSec?.[0])).toBeGreaterThanOrEqual(240);
     expect(api.Unit!.StartLimitIntervalSec).toEqual(["0"]);
@@ -160,4 +161,24 @@ describe("litestream template and api.env contract", () => {
     expect(env.CONTENT_REPO).toBe("shrincsnet/shrincs.review");
     expect(env.NO_PROXY?.split(",")).toEqual(expect.arrayContaining(["169.254.169.254", ".s3.us-east-1.amazonaws.com"]));
   });
+});
+
+describe("install.sh: an upgrade has to answer requests, not only /healthz", () => {
+  // The part of install.sh between the healthz wait and the way back, with a curl that answers `ok` times and then fails.
+  const text = readFileSync(join(import.meta.dirname, "../../infra/host/install.sh"), "utf8");
+  const part = text.slice(text.indexOf('    SERVE_SECONDS="'), text.indexOf('    if [ "$healthy" != 1 ]; then'));
+  const run = (ok: number, noBack: string) =>
+    execFileSync("bash", ["-c", `set -euo pipefail
+declare -A CFG=([API_PORT]=8080); healthy=1 WAS_HEALTHY=1 SHRINCS_NO_BACK=${noBack} SHRINCS_SERVE_SECONDS=2 calls=0
+log() { echo "log: $1"; }; die() { echo "die: $1"; exit 1; }; sleep() { command sleep 0.05; }
+curl() { calls=$((calls + 1)); [ "$calls" -le ${ok} ]; }
+${part}
+echo "healthy=$healthy calls=$calls"`], { encoding: "utf8" });
+  it("keeps a release that answers", () => expect(run(1e6, "0")).toContain("healthy=1"));
+  it("gives up on one that passes /healthz and then stops answering", () => {
+    const out = run(4, "0");
+    expect(out).toContain("does not answer requests");
+    expect(out).toContain("healthy=0 calls=7");
+  });
+  it("does not watch the release of the way back", () => expect(run(0, "1")).toContain("healthy=1 calls=0"));
 });
