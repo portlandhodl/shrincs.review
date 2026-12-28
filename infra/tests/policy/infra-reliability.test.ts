@@ -175,9 +175,9 @@ describe("egress-proxy logrotate + auto-recover and api-host alert shipper + 24G
     expect(alarm).toMatch(/alarm_actions\s*=\s*\["arn:aws:automate:\$\{var\.region\}:ec2:recover"\]/);
   });
 
-  it("sets shrincs-api.service MemoryMax=24G, masks fwupd-refresh, bounds edge-not-found logs, and wires all six sanitized journal ALERT markers", () => {
+  it("sets shrincs-api.service MemoryMax=48G, masks fwupd-refresh, bounds edge-not-found logs, and wires all six sanitized journal ALERT markers", () => {
     const unit = read(join(INFRA, "host/systemd/shrincs-api.service"));
-    expect(unit).toMatch(/^MemoryMax=24G$/m);
+    expect(unit).toMatch(/^MemoryMax=48G$/m);
     expect(unit).toMatch(/^Environment=SQLITE_WAL_AUTOCHECKPOINT=0$/m);
 
     const litestream = read(join(INFRA, "host/litestream.yml.tmpl"));
