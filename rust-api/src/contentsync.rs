@@ -24,7 +24,7 @@ use tokio::{io::AsyncReadExt, sync::mpsc, task::{AbortHandle, spawn_blocking}, t
 
 const KEEP: usize = 3;
 /// Maximum compressed tarball download size (512 MiB).
-pub const DEFAULT_MAX_TARBALL_BYTES: u64 = 512 * 1024 * 1024;
+pub const DEFAULT_MAX_TARBALL_BYTES: u64 = 2048 * 1024 * 1024;
 /// Maximum number of file/directory entries permitted in a synced content tarball.
 pub const DEFAULT_MAX_TARBALL_ENTRIES: usize = 2_000_000;
 /// Bounds for `SHRINCS_CONTENT_SYNC_MAX_ENTRIES`.

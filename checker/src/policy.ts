@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { err, type Issue } from "./issues.ts";
-import { BUG_CREDIT_GRADES, BUG_CREDIT_SEVERITIES, MISSION_TIERS, SEVERITIES, type BugCreditSeverity, type PointsPolicy, type Severity, type Stratum } from "./model.ts";
+import { BUG_CREDIT_GRADES, BUG_CREDIT_SEVERITIES, EVIDENCE_METHODS, MISSION_TIERS, SEVERITIES, type BugCreditSeverity, type PointsPolicy, type Severity, type Stratum } from "./model.ts";
 
 export interface StratumRule {
   order: number;
@@ -133,7 +133,7 @@ export const DEFAULT_STRATA_POLICY: StrataPolicy = {
 };
 
 export const DEFAULT_POINTS_POLICY: PointsPolicy = {
-  version: "points-12",
+  version: "points-13",
   finding_accepted: { informational: 50, low: 300, medium: 1600, high: 5000, critical: 10000 },
   finding_refuted: { informational: -200, low: -400, medium: -1000, high: -3000, critical: -6000 },
   duplicate_spam_penalty: -200,
@@ -183,6 +183,16 @@ export const DEFAULT_POINTS_POLICY: PointsPolicy = {
   graveyard_mission_check: 25,
   null_result_accepted: 40,
   null_result_daily_cap: 600,
+  null_result_daily_curve_since: "2026-12-27",
+  null_result_prose_daily_cap: 400,
+  null_result_verified_methods: ["runner", "proof"],
+  null_result_verified_multiplier: 1.25,
+  null_result_daily_curve: [
+    { up_to: 600, multiplier: 1.0 },
+    { up_to: 900, multiplier: 0.5 },
+    { up_to: 1200, multiplier: 0.25 },
+    { up_to: 1500, multiplier: 0.1 },
+  ],
   null_result_target_decay: [
     { max_prior: 3, centipoints: 40 },
     { max_prior: 8, centipoints: 25 },
@@ -471,6 +481,7 @@ export function validatePointsPolicy(policy: Policy): Issue[] {
   }
   for (const capKey of [
     "null_result_daily_cap",
+    "null_result_prose_daily_cap",
     "failed_refutation_daily_cap",
     "deliverable_daily_cap",
     "informational_finding_daily_cap",
@@ -491,6 +502,53 @@ export function validatePointsPolicy(policy: Policy): Issue[] {
     const v = raw.informational_finding_daily_cap_since;
     if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(v)) {
       out.push(err(pPath, "points.policy-shape", "informational_finding_daily_cap_since: must be a YYYY-MM-DD UTC date string"));
+    }
+  }
+  if (raw.null_result_daily_curve_since !== undefined) {
+    const v = raw.null_result_daily_curve_since;
+    if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(v)) {
+      out.push(err(pPath, "points.policy-shape", "null_result_daily_curve_since: must be a YYYY-MM-DD UTC date string"));
+    }
+  }
+  if (raw.null_result_verified_multiplier !== undefined) {
+    const v = raw.null_result_verified_multiplier;
+    if (typeof v !== "number" || !Number.isFinite(v) || v < 1 || v > 5) {
+      out.push(err(pPath, "points.policy-shape", "null_result_verified_multiplier: must be a finite number in [1, 5]"));
+    }
+  }
+  if (raw.null_result_verified_methods !== undefined) {
+    const methods = raw.null_result_verified_methods;
+    if (!Array.isArray(methods) || methods.length === 0) {
+      out.push(err(pPath, "points.policy-shape", "null_result_verified_methods: must be a non-empty list of evidence methods"));
+    } else {
+      for (let i = 0; i < methods.length; i++) {
+        if (typeof methods[i] !== "string" || !(EVIDENCE_METHODS as readonly string[]).includes(methods[i] as string)) {
+          out.push(err(pPath, "points.policy-shape", `null_result_verified_methods[${i}]: must be one of ${EVIDENCE_METHODS.join(", ")}`));
+        }
+      }
+    }
+  }
+  if (raw.null_result_daily_curve !== undefined) {
+    const tiers = raw.null_result_daily_curve;
+    if (!Array.isArray(tiers) || tiers.length === 0) {
+      out.push(err(pPath, "points.null-result-curve", "null_result_daily_curve: must be a non-empty list of { up_to, multiplier }"));
+    } else {
+      let prevUpTo = 0;
+      for (let i = 0; i < tiers.length; i++) {
+        const t = tiers[i] as Record<string, unknown> | null;
+        if (!t || typeof t !== "object" || Array.isArray(t)) {
+          out.push(err(pPath, "points.null-result-curve", `null_result_daily_curve[${i}]: must be an object`));
+          continue;
+        }
+        if (typeof t.up_to !== "number" || !Number.isInteger(t.up_to) || t.up_to <= prevUpTo) {
+          out.push(err(pPath, "points.null-result-curve", `null_result_daily_curve[${i}].up_to: must be a strictly increasing positive integer`));
+        } else {
+          prevUpTo = t.up_to;
+        }
+        if (typeof t.multiplier !== "number" || !Number.isFinite(t.multiplier) || t.multiplier <= 0 || t.multiplier > 1) {
+          out.push(err(pPath, "points.null-result-curve", `null_result_daily_curve[${i}].multiplier: must be a finite number in (0, 1]`));
+        }
+      }
     }
   }
   if (raw.accept_review_pool_max_multiples !== undefined) {

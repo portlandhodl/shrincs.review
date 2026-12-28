@@ -21,6 +21,7 @@ import {
   type FindingFrontMatter,
   type Link,
   type MissionTier,
+  type NullResultDailyCurveTier,
   type PinRef,
   type PointsPolicy,
   type RecordFile,
@@ -249,6 +250,79 @@ export function nullResultBaseAmount(priorOnTarget: number, pp: PointsPolicy): n
     if (t.max_prior === null || priorOnTarget < t.max_prior) return t.centipoints;
   }
   return tiers[tiers.length - 1]?.centipoints ?? pp.null_result_accepted;
+}
+
+const DEFAULT_NULL_RESULT_VERIFIED_METHODS: readonly string[] = ["runner", "proof"];
+
+/**
+ * Whether a graveyard null-result record carries at least one decisive (`supports` | `contradicts`) verifiable
+ * evidence receipt (`method` in `null_result_verified_methods`, default `["runner", "proof"]`) whose `pin_index`
+ * points to a concrete pinned source entry (`pin` + `path`) (`points-13`).
+ */
+export function isEvidenceBackedNullResult(
+  data: Record<string, unknown> | undefined,
+  pp: Partial<PointsPolicy>,
+): boolean {
+  if (!data) return false;
+  const methods =
+    Array.isArray(pp.null_result_verified_methods) && pp.null_result_verified_methods.length > 0
+      ? (pp.null_result_verified_methods as readonly string[])
+      : DEFAULT_NULL_RESULT_VERIFIED_METHODS;
+  const pins = Array.isArray(data.pins) ? data.pins : [];
+  const receipts = Array.isArray(data.evidence_receipts) ? data.evidence_receipts : [];
+  if (pins.length === 0 || receipts.length === 0) return false;
+  for (const item of receipts) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const r = item as Record<string, unknown>;
+    const method = typeof r.method === "string" ? r.method : "";
+    const result = typeof r.result === "string" ? r.result : "";
+    const pinIndex = typeof r.pin_index === "number" && Number.isInteger(r.pin_index) ? r.pin_index : -1;
+    if (!methods.includes(method)) continue;
+    if (result !== "supports" && result !== "contradicts") continue;
+    if (pinIndex < 0 || pinIndex >= pins.length) continue;
+    const pin = pins[pinIndex];
+    if (!pin || typeof pin !== "object" || Array.isArray(pin)) continue;
+    const pinObj = pin as Record<string, unknown>;
+    const pinId = typeof pinObj.pin === "string" ? pinObj.pin.trim() : "";
+    const pinPath = typeof pinObj.path === "string" ? pinObj.path.trim() : "";
+    if (pinId.length > 0 && pinPath.length > 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Piecewise marginal payout along `null_result_daily_curve` starting from `already` centipoints paid today
+ * up to `maxCap` (`points-13`). Keeps payouts monotonic and boundary-continuous with zero splitting incentive.
+ */
+export function nullResultDailyCurveAward(
+  already: number,
+  rawCp: number,
+  curve: readonly NullResultDailyCurveTier[],
+  maxCap: number,
+): number {
+  if (rawCp <= 0 || already >= maxCap || curve.length === 0) return 0;
+  let remainingRaw = rawCp;
+  let pos = already;
+  let earned = 0;
+  for (const tier of curve) {
+    if (remainingRaw <= 0 || pos >= maxCap) break;
+    if (!Number.isFinite(tier.up_to) || !Number.isFinite(tier.multiplier) || tier.multiplier <= 0) continue;
+    const tierEnd = Math.min(tier.up_to, maxCap);
+    if (pos >= tierEnd) continue;
+    const room = tierEnd - pos;
+    const maxPayHere = remainingRaw * tier.multiplier;
+    if (maxPayHere <= room) {
+      earned += maxPayHere;
+      pos += maxPayHere;
+      remainingRaw = 0;
+    } else {
+      earned += room;
+      pos = tierEnd;
+      remainingRaw -= room / tier.multiplier;
+    }
+  }
+  const rounded = roundHalfEven(earned);
+  return Math.max(0, Math.min(rounded, Math.max(0, maxCap - already)));
 }
 
 /** Per-author, per-anchor-target multiplier on accepted `informational` and `low` findings (`points-9`). */
@@ -1526,6 +1600,31 @@ export function objectPoints(repo: RepoContent, ctx: DeriveContext, pp: PointsPo
   const usedFailedRefToday = new Map<string, number>();
   const usedDeliverableToday = new Map<string, number>();
   const nullDailyCap = typeof pp.null_result_daily_cap === "number" ? pp.null_result_daily_cap : Number.MAX_SAFE_INTEGER;
+  const nullCurve = Array.isArray(pp.null_result_daily_curve)
+    ? pp.null_result_daily_curve.filter(
+        (t): t is NullResultDailyCurveTier =>
+          Boolean(t) &&
+          typeof t.up_to === "number" &&
+          Number.isFinite(t.up_to) &&
+          t.up_to > 0 &&
+          typeof t.multiplier === "number" &&
+          Number.isFinite(t.multiplier) &&
+          t.multiplier > 0,
+      )
+    : [];
+  const nullCurveCeiling = nullCurve.reduce((m, t) => Math.max(m, t.up_to), 0);
+  const nullCurveSince =
+    typeof pp.null_result_daily_curve_since === "string" && ISO_DAY_ONLY_RE.test(pp.null_result_daily_curve_since)
+      ? pp.null_result_daily_curve_since
+      : undefined;
+  const nullProseCap =
+    typeof pp.null_result_prose_daily_cap === "number" ? pp.null_result_prose_daily_cap : nullDailyCap;
+  const nullVerifiedMult =
+    typeof pp.null_result_verified_multiplier === "number" &&
+    Number.isFinite(pp.null_result_verified_multiplier) &&
+    pp.null_result_verified_multiplier > 0
+      ? pp.null_result_verified_multiplier
+      : 1;
   const failedRefDailyCap = typeof pp.failed_refutation_daily_cap === "number" ? pp.failed_refutation_daily_cap : Number.MAX_SAFE_INTEGER;
   const deliverableDailyCap = typeof pp.deliverable_daily_cap === "number" ? pp.deliverable_daily_cap : Number.MAX_SAFE_INTEGER;
 
@@ -1559,13 +1658,18 @@ export function objectPoints(repo: RepoContent, ctx: DeriveContext, pp: PointsPo
       const prior = Math.max(0, ...anchors.map((anc) => priorNullByAnchor.get(anc) ?? 0));
       for (const anc of anchors) priorNullByAnchor.set(anc, (priorNullByAnchor.get(anc) ?? 0) + 1);
       const baseCp = nullResultBaseAmount(prior, pp);
-      const total = roundHalfEven(baseCp * missionMultiplier(pp, cls.missionTier));
+      const useCurve = nullCurve.length > 0 && (nullCurveSince === undefined || a.day >= nullCurveSince);
+      const verified = useCurve && isEvidenceBackedNullResult(recordById.get(a.subject)?.data as Record<string, unknown> | undefined, pp);
+      const total = roundHalfEven(baseCp * missionMultiplier(pp, cls.missionTier) * (verified ? nullVerifiedMult : 1));
+      const maxCap = verified ? nullCurveCeiling : Math.min(nullProseCap, nullCurveCeiling);
       splitHalfEven(total, a.authors.map(() => 1)).forEach((cp, i) => {
         const person = a.authors[i];
         if (person === undefined || cp <= 0) return;
         const key = `${person}|${a.day}`;
         const already = usedNullToday.get(key) ?? 0;
-        const pay = Math.max(0, Math.min(cp, nullDailyCap - already));
+        const pay = useCurve
+          ? nullResultDailyCurveAward(already, cp, nullCurve, maxCap)
+          : Math.max(0, Math.min(cp, nullDailyCap - already));
         usedNullToday.set(key, already + pay);
         if (pay > 0) out.push({ person, centipoints: pay, event: "null-result-accepted", subject: a.subject, policy_version: pp.version });
       });

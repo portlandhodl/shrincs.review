@@ -31,7 +31,8 @@ pub fn compare(base: &Value, c: &Value) -> Found {
     if f["uncapped"] == true {
         let pp = policy.0["points"].as_object_mut().unwrap();
         for k in ["graph_daily_cap", "null_result_daily_cap", "failed_refutation_daily_cap", "deliverable_daily_cap", "informational_finding_daily_cap", "pair_cap_per_30d"] { pp.insert(k.into(), json!(9_007_199_254_740_991i64)); }
-        pp.shift_remove("bug_report_cap_7d"); pp.insert("duplicate_free_count_30d".into(), json!(0));
+        for k in ["bug_report_cap_7d", "null_result_daily_curve", "null_result_prose_daily_cap", "null_result_verified_multiplier"] { pp.shift_remove(k); }
+        pp.insert("duplicate_free_count_30d".into(), json!(0));
         pp.insert("exclude_meta_graveyard_findings".into(), json!(false));
         pp.insert("exclude_misalignment_receipt_graveyard".into(), json!(false));
         if let Some(b) = pp.get_mut("breadth_bonus") { b["include_graph_nodes"] = json!(true); b["min_finding_severity"] = json!("informational"); }

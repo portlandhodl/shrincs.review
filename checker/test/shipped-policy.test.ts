@@ -45,7 +45,7 @@ describe("the shipped policy", () => {
       per_person_area_cooldown_hours: 24, area_kinds: ["SPC", "COD", "IMP", "CON"], min_area_lines: 5, recycle_productive_areas: true,
     });
     expect(policy.points).toMatchObject({
-      version: "points-12",
+      version: "points-13",
       question_batch_full: 125,
       informational_finding_daily_cap: 600,
       informational_finding_daily_cap_since: "2026-12-19",
