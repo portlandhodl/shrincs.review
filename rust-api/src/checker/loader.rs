@@ -57,6 +57,30 @@ struct Walked {
     real: Option<PathBuf>,
 }
 
+/// The same text without room to grow. A new one: the allocator leaves a text that only shrinks in its old block.
+fn exact_text(s: String) -> String {
+    if s.capacity() == s.len() { s } else { s.as_str().to_owned() }
+}
+
+/// The same value without room to grow. A record stays in memory as long as its content, and the room that parsing left was a
+/// sixth of all records (2026-12-28).
+fn exact(v: Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(exact_text(s)),
+        Value::Array(l) => {
+            let mut out = Vec::with_capacity(l.len());
+            out.extend(l.into_iter().map(exact));
+            Value::Array(out)
+        }
+        Value::Object(m) => {
+            let mut out = crate::util::Object::with_capacity(m.len());
+            out.extend(m.into_iter().map(|(k, v)| (exact_text(k), exact(v))));
+            Value::Object(out)
+        }
+        v => v,
+    }
+}
+
 impl<'a> Checkout<'a> {
     fn new(root: &'a Path) -> Checkout<'a> {
         Checkout { root, real: root.canonicalize().ok(), known: HashMap::new() }
@@ -103,7 +127,7 @@ impl<'a> Checkout<'a> {
         if let Some(old) = self.known.get(path.as_str()).filter(|old| old.body == body && same(&old.data, &data)) {
             return Ok(Arc::clone(old));
         }
-        Ok(Arc::new(RecordFile { path, data, body }))
+        Ok(Arc::new(RecordFile { path: exact_text(path), data: exact(data), body: exact_text(body) }))
     }
     fn record_at(&self, p: &Path, read: &Path) -> Result<Arc<RecordFile>, String> {
         let bytes = self.read_at(p, read)?;
@@ -316,5 +340,27 @@ pub fn load_policy(root: &Path) -> Result<Policy, String> {
     match patterns.into_iter().find(|p| js::is_unsafe_pattern(p)) {
         Some(p) => Err(format!("policy: the pattern {p} repeats too much, or repeats what can match nothing")),
         None => Ok(policy),
+    }
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use super::*;
+
+    #[test]
+    fn exact_keeps_the_value_and_drops_the_spare_room() {
+        let mut text = String::with_capacity(100);
+        text.push_str("text");
+        let mut list = Vec::with_capacity(50);
+        list.extend([json!(1), json!(null), Value::String(text), json!({ "z": 1, "a": [true, 2.5] })]);
+        let before = json!({ "z": "", "b": Value::Array(list), "a": {} });
+        let after = exact(before.clone());
+        assert_eq!(js::stringify(&after), js::stringify(&before));
+        let mut roomy = String::with_capacity(100);
+        roomy.push_str("text");
+        let Value::Array(l) = exact(Value::Array({ let mut l = Vec::with_capacity(9); l.push(Value::String(roomy)); l })) else { unreachable!() };
+        assert_eq!(l.capacity(), 1);
+        assert_eq!(l[0].as_str(), Some("text"));
+        assert!(matches!(&l[0], Value::String(s) if s.capacity() == 4));
     }
 }
