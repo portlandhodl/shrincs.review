@@ -1151,7 +1151,7 @@ struct Progress {
 }
 
 /// Ledger entries posted in one writer hold when a settlement plan is posted: about half a second's worth.
-const SETTLEMENT_PART: usize = 250;
+pub(crate) const SETTLEMENT_PART: usize = 250;
 
 fn held_json(held: &[(&str, u64)]) -> Value {
     Value::Object(held.iter().map(|(step, ms)| ((*step).to_owned(), (*ms).into())).collect())

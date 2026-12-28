@@ -24,7 +24,8 @@ use crate::{
         derive::{DeriveContext, classify_reviews, current_round, derive_finding, derive_node_status}, envelope::{envelope, new_boundary}, model::{FindingBundle, RecordFile, Records, RepoContent},
         text::locale_cmp,
     },
-    context::{CallError, Ctx}, db::{bind, number}, graveyard_mission::promoted_misalignment_designations, js, people::refresh_all_tiers, settle::settle_ledger,
+    context::{CallError, Ctx}, db::{bind, number}, graveyard_mission::promoted_misalignment_designations, js, people::refresh_all_tiers, contentsync::SETTLEMENT_PART,
+    settle::{plan_settlement, post_settlement_part, settle_ledger},
     tasks::{derive_ctx, derive_ctx_without_designations, memoized_reads}, util::{Error, MIN, Ms, Object, Res, invalid, iso, not_found, sha256},
 };
 use indexmap::IndexMap;
@@ -2036,6 +2037,45 @@ pub fn resettle(ctx: &Ctx, request_id: &str) -> Res<i64> {
     ctx.db.yield_lock();
     ctx.db.tx(|| refresh_all_tiers(ctx, request_id))?;
     Ok(n)
+}
+
+/// Plans made before `resettle_with_reader` settles on the writer, because the ledger moved during each of them.
+const RESETTLE_PLANS: usize = 3;
+
+/// `resettle` with the settlement worked out on a reader and posted in parts, as content sync does it (#132717). Worked out on the
+/// writer it took about 11 s after nearly every review, and held up all writes for most of the time (2026-12-27).
+pub fn resettle_with_reader(ctx: &Ctx, request_id: &str, reader: Option<&dyn Fn() -> crate::db::Db>) -> Res<i64> {
+    let Some(make_reader) = reader.filter(|_| !ctx.db.in_transaction() && !ctx.db.is_reader()) else { return resettle(ctx, request_id) };
+    let mut posted = 0;
+    for _ in 0..RESETTLE_PLANS {
+        let plan = ctx.db.released(|| {
+            let on_reader = ctx.app.ctx(make_reader());
+            let Some(repo) = on_reader.repo.clone() else { return Ok(None) };
+            let plan = plan_settlement(&on_reader, &repo);
+            on_reader.db.end_snapshot();
+            Ok(Some((repo, plan?)))
+        });
+        // An error shows again, and is reported, where the writer settles.
+        let Ok(plan) = plan else { break };
+        let Some((repo, mut plan)) = plan else { return Ok(0) };
+        let done = loop {
+            // An import may have replaced the content meanwhile: then the plan is not posted.
+            let part = post_settlement_part(&ctx.current(), &repo, &mut plan, SETTLEMENT_PART, request_id)?;
+            ctx.db.yield_lock();
+            match part {
+                Some(false) => {}
+                Some(true) => break true,
+                None => break false,
+            }
+        };
+        posted += plan.posted() as i64;
+        if done {
+            let ctx = &ctx.current();
+            ctx.db.tx(|| refresh_all_tiers(ctx, request_id))?;
+            return Ok(posted);
+        }
+    }
+    Ok(posted + resettle(&ctx.current(), request_id)?)
 }
 
 /// The `auto-review.result` event. `ev.result` is checked again here: the API does not trust the Lambda's parse any more

@@ -1167,6 +1167,10 @@ pub fn plan_settlement(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<SettlementPlan
     let key = settlement_key_of(ctx, repo)?;
     let ledger = match key { Some(k) => k.ledger, None => settlement_ledger_digest(ctx)? };
     let mut entries = vec![];
+    // As in `settle_ledger`: settled from the same inputs already.
+    if key.is_some() && *ctx.app.state.get(SettlementCache::default).0.lock() == key {
+        return Ok(SettlementPlan { entries, ledger, key, next: 0 });
+    }
     settlement_pass(ctx, repo, &mut |entry, reverses| {
         entries.push((entry.clone(), reverses));
         Ok(())

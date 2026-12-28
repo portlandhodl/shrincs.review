@@ -925,7 +925,7 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
     server.clone().prepare_soon(&Handle::current());
     let reviews = s.auto_review.is_some();
     let (checked, stopping, line) = (Mutex::new(CheckedAt::default()), stop.clone(), log.clone());
-    let (dispatch_stop, dispatch_reader, resettled, resettle_log) = (stop.clone(), server.clone(), server.clone(), log.clone());
+    let (dispatch_stop, dispatch_reader, resettled, resettle_reader, resettle_log) = (stop.clone(), server.clone(), server.clone(), server.clone(), log.clone());
     let jobs = Jobs {
         sweep: {
             let sweep_reader = server.clone();
@@ -940,7 +940,13 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
             let make_reader = || dispatch_reader.reader();
             autoreview::dispatch_with_reader(ctx, &|| dispatch_stop.stopped(), Some(&make_reader)).map(drop)
         })),
-        resettle: reviews.then(|| Arc::new(move |id: String| job(&resettled, "auto-review-resettle", &resettle_log, move |ctx| autoreview::resettle(ctx, &id).map(drop))()) as Arc<dyn Fn(String) -> Work + Send + Sync>),
+        resettle: reviews.then(|| Arc::new(move |id: String| {
+            let from = resettle_reader.clone();
+            job(&resettled, "auto-review-resettle", &resettle_log, move |ctx| {
+                let make_reader = || from.reader();
+                autoreview::resettle_with_reader(ctx, &id, Some(&make_reader)).map(drop)
+            })()
+        }) as Arc<dyn Fn(String) -> Work + Send + Sync>),
         content_sync: content_sync.clone().map(|c| Arc::new(Synced(c)) as Arc<dyn Syncing>),
         content_interval_seconds: s.content_sync.as_ref().and_then(|c| c.interval_seconds),
         export_data: s.export_dir.clone().map(|dir| export_job(&server, dir, s.db_path.clone())),
