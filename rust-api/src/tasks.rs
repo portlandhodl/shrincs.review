@@ -5,7 +5,7 @@ use crate::{
     checker::{
         campaigns::{bypass_window_campaign_ids, campaign_by_id},
         derive::{ById, CountedReview, DeriveContext, FindingOutcome, ReviewerInfo, classify_reviews, derive_finding, derive_node_status, is_amnesty_promoted_graveyard},
-        knowledge_web::record_content_sha256, follow_ups::{FOLLOW_UP_SUBJECT_PREFIX, DerivedLead, FollowUpPolicy, follow_up_leads, follow_up_policy, select_follow_up_indices}, ids::{CONTRIBUTOR_TASK_ID_FLOOR, GENERATED_TASK_ID_FLOOR}, model::{GovernanceRoster, RecordFile, RepoContent},
+        knowledge_web::record_content_sha256, follow_ups::{FOLLOW_UP_SUBJECT_PREFIX, DerivedLead, FollowUpPolicy, follow_up_leads, follow_up_policy, prepared_selection, select_prepared}, ids::{CONTRIBUTOR_TASK_ID_FLOOR, GENERATED_TASK_ID_FLOOR}, model::{GovernanceRoster, RecordFile, RepoContent},
         policy::Policy,
         schema::is_lead_auto_id, text::tokens,
     },
@@ -252,6 +252,10 @@ pub fn prepare_content_for_import(repo: &RepoContent, policy: &Policy) {
     follow_up_texts(repo);
     prepared_repo_task_files(repo, policy);
     prepared_follow_ups(repo);
+    let follow_ups = follow_up_policy(policy);
+    if follow_ups.auto_task {
+        prepared_selection(repo, &follow_ups);
+    }
     prepared_repo_ids(repo);
     review_subject_authors(repo);
     crate::autoreview::prepare_content_for_autoreview(repo);
@@ -2956,7 +2960,7 @@ struct FollowUpMeta<'a> {
     pins: Vec<String>,
 }
 
-/// `auto_task_follow_ups_in_repo` over borrowed leads: same selection with `PreparedSimilarity` dedup against
+/// `auto_task_follow_ups_in_repo` over `leads`, which are `follow_up_leads(repo)`: same selection with `PreparedSimilarity` dedup against
 /// earlier proposed follow-ups and merged findings/graveyard/tasks on overlapping targets (#150029).
 fn selected_follow_ups<'a>(
     leads: &'a [DerivedLead],
@@ -2965,7 +2969,10 @@ fn selected_follow_ups<'a>(
     bypass_daily_cap: &HashSet<String>,
     exclude: &HashSet<String>,
 ) -> Vec<&'a DerivedLead> {
-    select_follow_up_indices(leads, Some(repo), p, bypass_daily_cap, exclude).into_iter().map(|i| &leads[i]).collect()
+    if !p.auto_task {
+        return Vec::new();
+    }
+    select_prepared(leads, &prepared_selection(repo, p), p, bypass_daily_cap, exclude).into_iter().map(|i| &leads[i]).collect()
 }
 
 /// ADR 0033: every open follow-up (proposed, not promoted, deduped, rate-limited by `auto_task_follow_ups`) becomes a

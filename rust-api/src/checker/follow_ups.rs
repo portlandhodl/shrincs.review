@@ -2,6 +2,8 @@
 //! Not ported: `validateFollowUps` and the gate's checks (part 3).
 use super::{envelope::envelope, issues::{Issue, err}, model::{RecordFile, RepoContent}, policy::Policy, text::{locale_cmp, tokens}};
 use crate::{context::Ctx, js, util::{Res, numbers, strings}};
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 use std::{collections::{HashMap, HashSet}, sync::{Arc, LazyLock}};
 use unicode_normalization::UnicodeNormalization;
@@ -130,31 +132,68 @@ pub fn select_follow_up_indices(
     if !p.auto_task {
         return Vec::new();
     }
-    let proposed: Vec<usize> = leads
-        .iter()
-        .enumerate()
-        .filter_map(|(i, d)| (d.state == "proposed" && !exclude.contains(&d.id)).then_some(i))
+    select_prepared(leads, &prepare_selection(leads, repo, p), p, bypass_daily_cap, exclude)
+}
+
+/// What the selection reads of the leads and the merged records, which the content and the similarity rule alone decide. An
+/// import makes it before it takes the writer: comparing texts there held up all other writes for 14 s (2026-12-28).
+pub struct PreparedSelection {
+    rule: (u64, u64),
+    /// Per lead its question and title; None for one that is not proposed, has no text, or repeats a merged record on one of its
+    /// targets.
+    texts: Vec<Option<[Text; 2]>>,
+}
+
+fn similarity_rule(p: &FollowUpPolicy) -> (u64, u64) {
+    (p.similarity.to_bits(), p.min_tokens.to_bits())
+}
+
+/// `prepare_selection` of `follow_up_leads(repo)`, kept with the content.
+pub fn prepared_selection(repo: &RepoContent, p: &FollowUpPolicy) -> Arc<PreparedSelection> {
+    let of = || prepare_selection(&follow_up_leads(repo).0, Some(repo), p);
+    let kept = repo.memo.get(of);
+    if kept.rule == similarity_rule(p) { kept } else { Arc::new(of()) }
+}
+
+fn prepare_selection(leads: &[DerivedLead], repo: Option<&RepoContent>, p: &FollowUpPolicy) -> PreparedSelection {
+    let texts: Vec<Option<[PreparedSimilarity; 2]>> = leads.par_iter()
+        .map(|d| (d.state == "proposed").then(|| [&d.question, &d.title].map(|t| PreparedSimilarity::new(t))).filter(|t| !t.iter().all(PreparedSimilarity::is_empty)))
         .collect();
-    if proposed.is_empty() {
+    let mut ids = TextIds::default();
+    let mut texts: Vec<Option<[Text; 2]>> = texts.into_iter().map(|t| t.map(|t| t.map(|t| ids.text(t)))).collect();
+    if let Some(repo) = repo {
+        let wanted = leads.iter().zip(&texts).filter(|(_, t)| t.is_some()).flat_map(|(d, _)| d.targets.iter().map(String::as_str)).filter(|t| !t.is_empty()).collect();
+        let corpus = build_follow_up_corpus_by_target(repo, &wanted, &mut ids);
+        texts.par_iter_mut().zip(leads).for_each(|(text, d)| {
+            let repeats = |[question, title]: &[Text; 2]| {
+                d.targets.iter().filter_map(|t| corpus.get(t.as_str())).any(|pool| pool.matches(question, p) || pool.matches(title, p))
+            };
+            if text.as_ref().is_some_and(repeats) {
+                *text = None;
+            }
+        });
+    }
+    PreparedSelection { rule: similarity_rule(p), texts }
+}
+
+/// `select_follow_up_indices` of the leads that `prepared` was made from.
+pub fn select_prepared(
+    leads: &[DerivedLead],
+    prepared: &PreparedSelection,
+    p: &FollowUpPolicy,
+    bypass_daily_cap: &HashSet<String>,
+    exclude: &HashSet<String>,
+) -> Vec<usize> {
+    if !p.auto_task {
         return Vec::new();
     }
-    let corpus_by_target = repo.map(|r| build_follow_up_corpus_by_target(r, &proposed, leads));
+    assert_eq!(leads.len(), prepared.texts.len(), "prepared from other follow-ups");
     let mut accepted = SimilarityPool::default();
     let mut per_day: HashMap<(Option<i64>, String), i64> = HashMap::new();
     let mut out = Vec::new();
-    for idx in proposed {
-        let d = &leads[idx];
-        let pq = PreparedSimilarity::new(&d.question);
-        let pt = PreparedSimilarity::new(&d.title);
-        if pq.is_empty() && pt.is_empty() {
-            continue;
-        }
-        if accepted.matches(&pq, p) || accepted.matches(&pt, p) {
-            continue;
-        }
-        if let Some(corpus) = corpus_by_target.as_ref()
-            && d.targets.iter().any(|t| corpus.get(t.as_str()).is_some_and(|pool| pool.matches(&pq, p) || pool.matches(&pt, p)))
-        {
+    for (idx, (d, texts)) in leads.iter().zip(&prepared.texts).enumerate() {
+        let Some([question, title]) = texts.as_ref().filter(|_| !exclude.contains(&d.id)) else { continue };
+        if accepted.matches(question, p) || accepted.matches(title, p) {
             continue;
         }
         if !bypass_daily_cap.contains(&d.id) {
@@ -164,8 +203,8 @@ pub fn select_follow_up_indices(
             }
             *n += 1;
         }
-        accepted.insert(pq);
-        accepted.insert(pt);
+        accepted.insert(question);
+        accepted.insert(title);
         out.push(idx);
     }
     out
@@ -193,58 +232,70 @@ pub fn auto_task_follow_ups_in_repo(
     Ok(select_follow_up_indices(leads, Some(repo), p, bypass_daily_cap, exclude).into_iter().map(|i| leads[i].clone()).collect())
 }
 
+/// A `PreparedSimilarity` with numbers for its texts, from one `TextIds`.
+#[derive(Clone)]
+struct Text {
+    /// The number of the normalised text; None without letters or digits.
+    norm: Option<u32>,
+    /// The numbers of its words, ascending.
+    words: Box<[u32]>,
+}
+
+/// The number of each word and of each normalised text, in the order of first use.
+#[derive(Default)]
+struct TextIds {
+    words: FxHashMap<String, u32>,
+    norms: FxHashMap<String, u32>,
+}
+
+impl TextIds {
+    fn text(&mut self, t: PreparedSimilarity) -> Text {
+        let number = |of: &mut FxHashMap<String, u32>, t: String| {
+            let next = of.len() as u32;
+            *of.entry(t).or_insert(next)
+        };
+        let mut words: Box<[u32]> = t.tokens.into_iter().map(|w| number(&mut self.words, w)).collect();
+        words.sort_unstable();
+        Text { norm: (!t.norm.is_empty()).then(|| number(&mut self.norms, t.norm)), words }
+    }
+}
+
 /// Texts that `matches` compares a candidate with, by the rule of `PreparedSimilarity::matches_prepared`.
 #[derive(Default)]
 struct SimilarityPool {
-    norms: HashSet<String>,
-    /// The number of each word, in the order of first use.
-    words: HashMap<String, u32>,
-    /// By word number: the items with that word.
-    by_word: Vec<Vec<u32>>,
-    /// Per item, its word numbers in ascending order.
-    items: Vec<Vec<u32>>,
+    norms: FxHashSet<u32>,
+    /// By word: the items with that word.
+    by_word: FxHashMap<u32, Vec<u32>>,
+    /// Per item, its words.
+    items: Vec<Box<[u32]>>,
 }
 
 impl SimilarityPool {
-    fn insert(&mut self, item: PreparedSimilarity) {
-        if item.is_empty() || !self.norms.insert(item.norm) {
+    fn insert(&mut self, item: &Text) {
+        if !item.norm.is_some_and(|n| self.norms.insert(n)) {
             return;
         }
         let idx = self.items.len() as u32;
-        let mut words: Vec<u32> = item
-            .tokens
-            .into_iter()
-            .map(|t| {
-                let next = self.words.len() as u32;
-                *self.words.entry(t).or_insert(next)
-            })
-            .collect();
-        words.sort_unstable();
-        self.by_word.resize_with(self.words.len(), Vec::new);
-        for &w in &words {
-            self.by_word[w as usize].push(idx);
+        for &w in &item.words {
+            self.by_word.entry(w).or_default().push(idx);
         }
-        self.items.push(words);
+        self.items.push(item.words.clone());
     }
 
     /// Looks up the candidate's rarest words first, and stops where no item that is still unseen can reach the similarity.
     /// The lists of common words name almost every item: with them, an import takes time by the square of the follow-ups.
-    fn matches(&self, candidate: &PreparedSimilarity, p: &FollowUpPolicy) -> bool {
-        if candidate.is_empty() {
-            return false;
-        }
-        if self.norms.contains(&candidate.norm) {
+    fn matches(&self, candidate: &Text, p: &FollowUpPolicy) -> bool {
+        let Some(norm) = candidate.norm else { return false };
+        if self.norms.contains(&norm) {
             return true;
         }
-        let n = candidate.tokens.len();
+        let n = candidate.words.len();
         if (n as f64) < p.min_tokens {
             return false;
         }
         let enough = |shared: usize, m: usize| shared as f64 / (n + m - shared) as f64 >= p.similarity;
-        let mut words: Vec<u32> = candidate.tokens.iter().filter_map(|t| self.words.get(t).copied()).collect();
-        let mut rarest: Vec<&[u32]> = words.iter().map(|&w| self.by_word[w as usize].as_slice()).collect();
+        let mut rarest: Vec<&[u32]> = candidate.words.iter().filter_map(|w| self.by_word.get(w)).map(Vec::as_slice).collect();
         rarest.sort_unstable_by_key(|l| l.len());
-        words.sort_unstable();
         for (i, list) in rarest.iter().enumerate() {
             // An item that is in none of the lists before shares at most the words from here on.
             let most = rarest.len() - i;
@@ -254,7 +305,7 @@ impl SimilarityPool {
             for &idx in *list {
                 let item = &self.items[idx as usize];
                 let m = item.len();
-                if (m as f64) >= p.min_tokens && enough(most.min(m), m) && enough(shared_words(&words, item), m) {
+                if (m as f64) >= p.min_tokens && enough(most.min(m), m) && enough(shared_words(&candidate.words, item), m) {
                     return true;
                 }
             }
@@ -276,8 +327,7 @@ fn shared_words(a: &[u32], b: &[u32]) -> usize {
     n
 }
 
-fn build_follow_up_corpus_by_target(repo: &RepoContent, proposed: &[usize], leads: &[DerivedLead]) -> HashMap<String, SimilarityPool> {
-    let wanted: HashSet<&str> = proposed.iter().flat_map(|&i| leads[i].targets.iter().map(String::as_str)).filter(|t| !t.is_empty()).collect();
+fn build_follow_up_corpus_by_target(repo: &RepoContent, wanted: &HashSet<&str>, ids: &mut TextIds) -> HashMap<String, SimilarityPool> {
     let mut by_target: HashMap<String, SimilarityPool> = HashMap::new();
     if wanted.is_empty() {
         return by_target;
@@ -288,19 +338,14 @@ fn build_follow_up_corpus_by_target(repo: &RepoContent, proposed: &[usize], lead
         if overlap.is_empty() {
             return;
         }
-        let prepared: Vec<PreparedSimilarity> = keys
-            .iter()
-            .filter_map(|k| r.str(k))
-            .map(PreparedSimilarity::new)
-            .filter(|ps| !ps.is_empty())
-            .collect();
+        let prepared: Vec<Text> = keys.iter().filter_map(|k| r.str(k)).map(PreparedSimilarity::new).filter(|t| !t.is_empty()).map(|t| ids.text(t)).collect();
         if prepared.is_empty() {
             return;
         }
         for target in overlap {
             let pool = by_target.entry(target).or_default();
             for item in &prepared {
-                pool.insert(item.clone());
+                pool.insert(item);
             }
         }
     };
@@ -480,7 +525,7 @@ mod tests {
         };
         for similarity in [0.0, 0.5, 0.8, 1.0] {
             let p = FollowUpPolicy { similarity, min_tokens: 3.0, ..follow_up_policy(&Policy::default()) };
-            let (mut pool, mut all, mut found) = (SimilarityPool::default(), Vec::<PreparedSimilarity>::new(), 0);
+            let (mut pool, mut ids, mut all, mut found) = (SimilarityPool::default(), TextIds::default(), Vec::<PreparedSimilarity>::new(), 0);
             for _ in 0..600 {
                 // Half are an earlier text with up to three words changed, so that many pairs are near the limit.
                 let mut words: Vec<String> = match next(2) {
@@ -496,9 +541,10 @@ mod tests {
                 let text = PreparedSimilarity::new(&words.join(" "));
                 let expected = !text.is_empty()
                     && all.iter().any(|o| text.norm == o.norm || (text.tokens.iter().any(|t| o.tokens.contains(t)) && text.matches_prepared(o, &p)));
-                assert_eq!(pool.matches(&text, &p), expected, "{similarity} {words:?}");
+                let numbered = ids.text(text.clone());
+                assert_eq!(pool.matches(&numbered, &p), expected, "{similarity} {words:?}");
                 found += usize::from(expected);
-                pool.insert(text.clone());
+                pool.insert(&numbered);
                 all.push(text);
             }
             assert!(found > 20 && found < 600, "{similarity}: {found}");
